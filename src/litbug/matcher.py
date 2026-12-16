@@ -225,12 +225,71 @@ def _validate_min_quartile(min_quartile: str) -> int:
     return QUARTILE_RANK[quartile_key]
 
 
+def _attach_abbreviations(
+    df: pl.DataFrame,
+    abbreviations_df: pl.DataFrame | None,
+) -> pl.DataFrame:
+    """Attaches ``abbr_issns`` and ``abbr_full_title`` via Polars left join."""
+    if (
+        abbreviations_df is None
+        or abbreviations_df.height == 0
+        or df.height == 0
+    ):
+        return df.with_columns(
+            [
+                pl.lit([], dtype=pl.List(pl.String)).alias("abbr_issns"),
+                pl.lit("", dtype=pl.String).alias("abbr_full_title"),
+            ]
+        )
+
+    dedup_abbr = abbreviations_df.unique(subset=["norm_abbr"], keep="first")
+    primary = df.join(
+        dedup_abbr.select(
+            [
+                "norm_abbr",
+                pl.col("abbr_issns").alias("_p_issns"),
+                pl.col("norm_full_title").alias("_p_title"),
+            ]
+        ),
+        left_on="norm_venue",
+        right_on="norm_abbr",
+        how="left",
+    )
+    fallback = primary.join(
+        dedup_abbr.select(
+            [
+                "norm_abbr",
+                pl.col("abbr_issns").alias("_f_issns"),
+                pl.col("norm_full_title").alias("_f_title"),
+            ]
+        ),
+        left_on="norm_venue_no_parens",
+        right_on="norm_abbr",
+        how="left",
+    )
+    return fallback.with_columns(
+        [
+            pl.coalesce(
+                [
+                    pl.col("_p_issns"),
+                    pl.col("_f_issns"),
+                    pl.lit([], dtype=pl.List(pl.String)),
+                ]
+            ).alias("abbr_issns"),
+            pl.coalesce(
+                [pl.col("_p_title"), pl.col("_f_title"), pl.lit("")]
+            ).alias("abbr_full_title"),
+        ]
+    ).drop(["_p_issns", "_p_title", "_f_issns", "_f_title"])
+
+
 def match_entries(
     entries: list[BibEntry],
     scimago_df: pl.DataFrame,
     min_quartile: str = "Q1",
     include_low_quality: bool = True,
     flag_preprints: bool = False,
+    abbreviations_df: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """Matches BibTeX entries against SCImago rankings using Polars.
 
@@ -252,6 +311,8 @@ def match_entries(
             column in the output DataFrame.
         flag_preprints: If True, preprints are also flagged ``low_quality = 1``.
             By default preprints are excluded (``low_quality = 0``).
+        abbreviations_df: Optional NLM Medline + JabRef abbreviation lookup
+            DataFrame from ``ensure_abbreviations_parquet``.
 
     Returns:
         A Polars DataFrame containing bibliography metadata, SCImago metrics,
@@ -274,7 +335,9 @@ def match_entries(
         "match_method": pl.String,
     }
 
-    non_preprints = bib_df.filter(pl.col("is_preprint") == 0)
+    non_preprints = _attach_abbreviations(
+        bib_df.filter(pl.col("is_preprint") == 0), abbreviations_df
+    )
 
     # Pass 1: Match by ISSN.
     issn_matches = (
@@ -342,9 +405,69 @@ def match_entries(
         .select(["row_id", *_MATCH_COLS, "match_method"])
     )
 
+    # Pass 4a: Match remaining via Medline/JabRef abbreviation ISSNs.
+    matched_after_parens = pl.concat(
+        [
+            issn_matches.select(["row_id"]),
+            title_matches.select(["row_id"]),
+            paren_matches.select(["row_id"]),
+        ]
+    )
+    rem_abbr = non_preprints.join(matched_after_parens, on="row_id", how="anti")
+    abbr_issn_matches = (
+        rem_abbr.select(["row_id", "abbr_issns"])
+        .explode("abbr_issns")
+        .filter(pl.col("abbr_issns").is_not_null())
+        .join(
+            issn_lookup,
+            left_on="abbr_issns",
+            right_on="match_issn",
+            how="inner",
+        )
+        .with_columns(
+            pl.col("sjr_quartile")
+            .replace_strict(QUARTILE_RANK, default=99, return_dtype=pl.Int32)
+            .alias("_q_order")
+        )
+        .sort(
+            by=["row_id", "_q_order", "sjr"],
+            descending=[False, False, True],
+            nulls_last=True,
+        )
+        .unique(subset=["row_id"], keep="first")
+        .with_columns(pl.lit("abbr_issn").alias("match_method"))
+        .select(["row_id", *_MATCH_COLS, "match_method"])
+    )
+
+    # Pass 4b: Match remaining via expanded full journal title.
+    matched_after_abbr_issn = pl.concat(
+        [matched_after_parens, abbr_issn_matches.select(["row_id"])]
+    )
+    rem_abbr_title = non_preprints.join(
+        matched_after_abbr_issn, on="row_id", how="anti"
+    )
+    abbr_title_matches = (
+        rem_abbr_title.filter(pl.col("abbr_full_title") != "")
+        .select(["row_id", "abbr_full_title"])
+        .join(
+            title_lookup,
+            left_on="abbr_full_title",
+            right_on="norm_title",
+            how="inner",
+        )
+        .with_columns(pl.lit("abbr_title").alias("match_method"))
+        .select(["row_id", *_MATCH_COLS, "match_method"])
+    )
+
     non_empty_matches = [
         df
-        for df in (issn_matches, title_matches, paren_matches)
+        for df in (
+            issn_matches,
+            title_matches,
+            paren_matches,
+            abbr_issn_matches,
+            abbr_title_matches,
+        )
         if df.height > 0
     ]
     all_matches = (
@@ -571,6 +694,51 @@ def _match_against_source(
         )
         if alt_matches.height > 0:
             found_frames.append(alt_matches)
+            matched_ids = pl.concat(
+                [matched_ids, alt_matches.select(["row_id"])]
+            )
+
+    # Pass 5a: NLM Medline / JabRef abbreviation ISSNs.
+    if "abbr_issns" in candidates.columns:
+        rem = candidates.join(matched_ids, on="row_id", how="anti")
+        abbr_issn_matches = (
+            rem.select(["row_id", "abbr_issns"])
+            .explode("abbr_issns")
+            .filter(pl.col("abbr_issns").is_not_null())
+            .join(
+                issn_lookup,
+                left_on="abbr_issns",
+                right_on="_match_issn",
+                how="inner",
+            )
+            .unique(subset=["row_id"], keep="first")
+            .with_columns(pl.lit("abbr_issn").alias(method_col))
+            .select(["row_id", *match_cols, method_col])
+        )
+        if abbr_issn_matches.height > 0:
+            found_frames.append(abbr_issn_matches)
+            matched_ids = pl.concat(
+                [matched_ids, abbr_issn_matches.select(["row_id"])]
+            )
+
+    # Pass 5b: NLM Medline / JabRef expanded full title.
+    if "abbr_full_title" in candidates.columns:
+        rem = candidates.join(matched_ids, on="row_id", how="anti").filter(
+            pl.col("abbr_full_title") != ""
+        )
+        abbr_title_matches = (
+            rem.select(["row_id", "abbr_full_title"])
+            .join(
+                title_lookup,
+                left_on="abbr_full_title",
+                right_on="_norm_title",
+                how="inner",
+            )
+            .with_columns(pl.lit("abbr_title").alias(method_col))
+            .select(["row_id", *match_cols, method_col])
+        )
+        if abbr_title_matches.height > 0:
+            found_frames.append(abbr_title_matches)
 
     if not found_frames:
         return pl.DataFrame(schema=empty_schema)
@@ -585,6 +753,7 @@ def match_entries_openalex_jufo(
     min_jufo_level: int | None = None,
     include_low_quality: bool = True,
     flag_preprints: bool = False,
+    abbreviations_df: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """Matches BibTeX entries against OpenAlex and JUFO combined using Polars.
 
@@ -605,6 +774,8 @@ def match_entries_openalex_jufo(
             below this level or unrated in JUFO are flagged ``low_quality = 1``.
         include_low_quality: Include the binary ``low_quality`` column (0/1).
         flag_preprints: If True, mark preprints as ``low_quality = 1``.
+        abbreviations_df: Optional NLM Medline + JabRef abbreviation lookup
+            DataFrame from ``ensure_abbreviations_parquet``.
 
     Returns:
         Polars DataFrame combining bibliography metadata, OpenAlex metrics and
@@ -620,7 +791,9 @@ def match_entries_openalex_jufo(
         )
 
     bib_df = _entries_to_dataframe(entries)
-    non_preprints = bib_df.filter(pl.col("is_preprint") == 0)
+    non_preprints = _attach_abbreviations(
+        bib_df.filter(pl.col("is_preprint") == 0), abbreviations_df
+    )
 
     ranked_oa = openalex_df.with_columns(
         pl.col("oa_quartile")

@@ -13,6 +13,7 @@ from litbug.bib import parse_bib_file
 from litbug.matcher import match_entries, match_entries_openalex_jufo
 from litbug.openalex_jufo import (
     SourceDownloadError,
+    ensure_abbreviations_parquet,
     ensure_jufo_parquet,
     ensure_openalex_parquet,
 )
@@ -222,8 +223,12 @@ def _run_update(args: Sequence[str]) -> int:
         cache_dir=parsed.cache_dir,
         force_update=parsed.force,
     )
-    for src in (oa_source, jufo_source):
-        if src.warning:
+    abbr_source = ensure_abbreviations_parquet(
+        cache_dir=parsed.cache_dir,
+        force_update=parsed.force,
+    )
+    for src in (oa_source, jufo_source, abbr_source):
+        if src is not None and src.warning:
             print(f"Warning: {src.warning}", file=sys.stderr)
     print(
         f"OpenAlex ({oa_source.version}, {oa_source.source}): {oa_source.path}"
@@ -232,6 +237,11 @@ def _run_update(args: Sequence[str]) -> int:
         f"JUFO ({jufo_source.version}, {jufo_source.source}): "
         f"{jufo_source.path}"
     )
+    if abbr_source is not None:
+        print(
+            f"Abbreviations ({abbr_source.version}, {abbr_source.source}): "
+            f"{abbr_source.path}"
+        )
     return 0
 
 
@@ -268,6 +278,17 @@ def _run_check(args: Sequence[str]) -> int:
     include_low_quality = not parsed.no_low_quality
     scimago_year: int | None = None
 
+    abbr_source = ensure_abbreviations_parquet(
+        cache_dir=parsed.cache_dir,
+        force_update=parsed.force_update,
+        offline=parsed.offline or parsed.scimago_csv is not None,
+    )
+    if abbr_source is not None and abbr_source.warning:
+        print(f"Warning: {abbr_source.warning}", file=sys.stderr)
+    abbreviations_df = (
+        pl.read_parquet(abbr_source.path) if abbr_source is not None else None
+    )
+
     if use_scimago:
         if parsed.scimago_csv is not None:
             dataset = resolve_local_scimago_csv(
@@ -292,6 +313,7 @@ def _run_check(args: Sequence[str]) -> int:
             min_quartile=parsed.min_quartile,
             include_low_quality=include_low_quality,
             flag_preprints=parsed.flag_preprints,
+            abbreviations_df=abbreviations_df,
         )
     else:
         oa_source = ensure_openalex_parquet(
@@ -319,6 +341,7 @@ def _run_check(args: Sequence[str]) -> int:
             min_jufo_level=parsed.min_jufo_level,
             include_low_quality=include_low_quality,
             flag_preprints=parsed.flag_preprints,
+            abbreviations_df=abbreviations_df,
         )
 
     summary = summarize_results(results_df)

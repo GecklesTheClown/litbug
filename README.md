@@ -49,9 +49,13 @@ Polars matching pipeline against both **OpenAlex** and **JUFO**:
 3. **Parenthesis-stripped title match**: Strips trailing qualifiers such as
    `Nature (London)` if exact title didn't match.
 4. **Alternate titles & abbreviations**: Falls back to OpenAlex alternate titles
-   and JUFO abbreviations/other titles (catching venues like `PNAS` or
-   abbreviated journal names).
-5. **OpenAlex-to-JUFO ISSN bridging**: If a BibTeX entry had no ISSN (or only an
+   and JUFO abbreviations/other titles (catching venues like `PNAS`).
+5. **ISO-4 / PubMed & JabRef abbreviation expansion**: Uses a cached lookup
+   built from NCBI's `J_Medline.txt` and JabRef's journal abbreviations list to
+   expand abbreviated BibTeX venues like `Sci. Rep.` → `Scientific Reports`
+   (ISSN `2045-2322`), `Nat. Biotechnol.`, or `Plant Physiol.` and match by
+   resolved ISSN or expanded title.
+6. **OpenAlex-to-JUFO ISSN bridging**: If a BibTeX entry had no ISSN (or only an
    abbreviation) and matched OpenAlex by title, `litbug` bridges OpenAlex's
    resolved ISSNs directly into JUFO so both citation metrics and expert-panel
    ratings are attached.

@@ -382,7 +382,7 @@ def render_html_report(
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>litbug report &mdash; {_esc(bib_name)}</title>
+  <title>LitterBug Report &mdash; {_esc(bib_name)}</title>
   <style>
     :root {{
       --bg: #f8fafc;
@@ -532,7 +532,7 @@ def render_html_report(
 <body>
   <div class="container">
     <header>
-      <h1>litbug Journal Ranking Report</h1>
+      <h1>LitterBug Journal Ranking Report</h1>
       <div class="meta">
         BibTeX: <strong>{_esc(bib_name)}</strong> &middot;
         Source: <strong>{_esc(source_label)}</strong> &middot;

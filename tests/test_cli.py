@@ -84,7 +84,7 @@ def test_cli_end_to_end_with_local_scimago_csv(tmp_path: pathlib.Path) -> None:
     assert by_key["arxiv2025pre"]["status"] == "Preprint"
 
     html_text = html_out.read_text(encoding="utf-8")
-    assert "litbug Journal Ranking Report" in html_text
+    assert "LitterBug Journal Ranking Report" in html_text
     assert "smith2024nature" in html_text
     assert "Preprint (arXiv)" in html_text
     assert "1 (Low)" in html_text
@@ -202,6 +202,11 @@ def test_cli_update_subcommand(
         lambda **_kw: CachedSource(
             path=fake_jufo, version="2026-12-15", source="downloaded"
         ),
+    )
+    monkeypatch.setattr(
+        cli_module,
+        "ensure_abbreviations_parquet",
+        lambda **_kw: None,
     )
     assert cli_main(["update", "--cache-dir", str(tmp_path)]) == 0
     out_text = capsys.readouterr().out
@@ -326,6 +331,11 @@ def test_cli_default_openalex_jufo_mode_end_to_end(
         lambda **_kw: CachedSource(
             path=jufo_path, version="2026-12-15", source="cache"
         ),
+    )
+    monkeypatch.setattr(
+        cli_module,
+        "ensure_abbreviations_parquet",
+        lambda **_kw: None,
     )
 
     bib_file = tmp_path / "refs.bib"

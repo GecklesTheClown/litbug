@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import csv
 import dataclasses
 import datetime
 import io
@@ -12,6 +13,7 @@ import pathlib
 import re
 import sys
 import tempfile
+import unicodedata
 import urllib.error
 import urllib.request
 import zipfile
@@ -28,9 +30,15 @@ OPENALEX_S3_PREFIX = "s3://openalex/"
 OPENALEX_HTTPS_PREFIX = "https://openalex.s3.amazonaws.com/"
 
 JUFO_BULK_URL = "https://jufo-rest.csc.fi/v1.1/massa.json.zip"
+MEDLINE_JOURNALS_URL = "https://ftp.ncbi.nih.gov/pubmed/J_Medline.txt"
+JABREF_ABBRV_URL = (
+    "https://raw.githubusercontent.com/JabRef/abbrv.jabref.org/main/"
+    "journals/journal_abbreviations_general.csv"
+)
 
 OPENALEX_CACHE_FILE = "openalex_sources.parquet"
 JUFO_CACHE_FILE = "jufo_channels.parquet"
+ABBREVIATIONS_CACHE_FILE = "journal_abbreviations.parquet"
 SOURCES_META_FILE = "sources_metadata.json"
 
 _OPENALEX_PARQUET_COLUMNS: list[str] = [
@@ -52,8 +60,22 @@ _OPENALEX_PARQUET_COLUMNS: list[str] = [
 ]
 
 _ISSN_CLEAN_RE = re.compile(r"[^0-9X]")
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _MIN_WORKS_FOR_QUARTILE = 20
 _RANKED_SOURCE_TYPES = ("journal", "book series", "conference")
+
+
+def _normalize_abbr_key(value: str | None) -> str:
+    """Normalizes a journal title or abbreviation key for lookup."""
+    if not value:
+        return ""
+    decomposed = unicodedata.normalize("NFKD", value)
+    ascii_text = decomposed.encode("ascii", "ignore").decode("ascii")
+    text = ascii_text.lower().replace("&", " and ")
+    text = _NON_ALNUM_RE.sub(" ", text).strip()
+    if text.startswith("the "):
+        text = text[4:].strip()
+    return text
 
 
 class SourceDownloadError(RuntimeError):
@@ -648,3 +670,213 @@ def ensure_jufo_parquet(
                 ),
             )
         raise
+
+
+def parse_abbreviations_sources(
+    medline_bytes: bytes | None = None,
+    jabref_bytes: bytes | None = None,
+) -> pl.DataFrame:
+    """Builds a deduplicated journal-abbreviation lookup DataFrame.
+
+    Combines NCBI's ``J_Medline.txt`` (mapping Medline/ISO-4 abbreviations to
+    full titles and ISSNs) with JabRef's general journal abbreviation CSV.
+
+    Args:
+        medline_bytes: Raw bytes of ``J_Medline.txt``.
+        jabref_bytes: Raw bytes of ``journal_abbreviations_general.csv``.
+
+    Returns:
+        Polars DataFrame with columns ``norm_abbr``, ``norm_full_title``, and
+        ``abbr_issns``.
+    """
+    schema = {
+        "norm_abbr": pl.String,
+        "norm_full_title": pl.String,
+        "abbr_issns": pl.List(pl.String),
+    }
+    by_abbr: dict[str, tuple[str, list[str]]] = {}
+
+    if medline_bytes:
+        text = medline_bytes.decode("utf-8", errors="replace")
+        for block in text.split("--------------------------------"):
+            fields: dict[str, str] = {}
+            for line in block.splitlines():
+                if ": " in line:
+                    key, val = line.split(": ", 1)
+                    fields[key.strip()] = val.strip()
+            if not fields:
+                continue
+            full_norm = _normalize_abbr_key(fields.get("JournalTitle", ""))
+            issns: list[str] = []
+            for issn_key in ("ISSN (Print)", "ISSN (Online)"):
+                cleaned = _clean_issn_token(fields.get(issn_key))
+                if cleaned and cleaned not in issns:
+                    issns.append(cleaned)
+            if not full_norm and not issns:
+                continue
+
+            for abbr_key in ("MedAbbr", "IsoAbbr"):
+                norm_abbr = _normalize_abbr_key(fields.get(abbr_key, ""))
+                if not norm_abbr:
+                    continue
+                if norm_abbr not in by_abbr:
+                    by_abbr[norm_abbr] = (full_norm, list(issns))
+                else:
+                    existing_title, existing_issns = by_abbr[norm_abbr]
+                    merged_issns = list(existing_issns)
+                    for token in issns:
+                        if token not in merged_issns:
+                            merged_issns.append(token)
+                    by_abbr[norm_abbr] = (
+                        existing_title or full_norm,
+                        merged_issns,
+                    )
+
+    if jabref_bytes:
+        text = jabref_bytes.decode("utf-8", errors="replace")
+        for row in csv.reader(io.StringIO(text)):
+            if len(row) < 2:
+                continue
+            full_norm = _normalize_abbr_key(row[0])
+            norm_abbr = _normalize_abbr_key(row[1])
+            if not full_norm or not norm_abbr or norm_abbr == full_norm:
+                continue
+            if norm_abbr not in by_abbr:
+                by_abbr[norm_abbr] = (full_norm, [])
+
+    if not by_abbr:
+        return pl.DataFrame(schema=schema)
+
+    rows = [
+        {
+            "norm_abbr": abbr,
+            "norm_full_title": full_title,
+            "abbr_issns": issns,
+        }
+        for abbr, (full_title, issns) in by_abbr.items()
+    ]
+    return pl.DataFrame(rows, schema=schema)
+
+
+def ensure_abbreviations_parquet(
+    cache_dir: pathlib.Path | None = None,
+    force_update: bool = False,
+    offline: bool = False,
+    today: datetime.date | None = None,
+    fetcher: Callable[[str], tuple[bytes, dict[str, str]]] | None = None,
+    head_fetcher: Callable[[str], dict[str, str]] | None = None,
+    show_progress: bool = True,
+) -> CachedSource | None:
+    """Ensures a local NLM Medline + JabRef journal abbreviation Parquet cache.
+
+    Non-fatal when offline with no cache (returns None so matching still works
+    without abbreviation expansion).
+
+    Args:
+        cache_dir: Cache directory override.
+        force_update: Re-download even if already checked today.
+        offline: Use cached Parquet only without network requests.
+        today: Optional date override for deterministic tests.
+        fetcher: Optional HTTP GET override.
+        head_fetcher: Optional HTTP HEAD override.
+        show_progress: Emit brief status lines to stderr.
+
+    Returns:
+        ``CachedSource`` pointing to the abbreviations Parquet, or None if
+        unavailable offline or download failed without a prior cache.
+    """
+    resolved_cache = cache_dir or get_default_cache_dir()
+    resolved_today = today or datetime.date.today()
+    get_fn = fetcher or _http_get
+    head_fn = head_fetcher or _http_head
+    cache_path = resolved_cache / ABBREVIATIONS_CACHE_FILE
+    meta = _load_meta(resolved_cache)
+    cached_version = meta.get("abbrv_updated", "unknown")
+
+    if offline:
+        if cache_path.exists():
+            return CachedSource(
+                path=cache_path, version=cached_version, source="cache"
+            )
+        return None
+
+    checked_today = meta.get("abbrv_last_checked") == resolved_today.isoformat()
+    if cache_path.exists() and not force_update and checked_today:
+        return CachedSource(
+            path=cache_path, version=cached_version, source="cache"
+        )
+
+    if cache_path.exists() and not force_update:
+        try:
+            head_headers = head_fn(MEDLINE_JOURNALS_URL)
+            remote_lm = head_headers.get("last-modified", "")
+            if remote_lm and remote_lm == cached_version:
+                _save_meta(
+                    resolved_cache,
+                    {"abbrv_last_checked": resolved_today.isoformat()},
+                )
+                return CachedSource(
+                    path=cache_path, version=cached_version, source="cache"
+                )
+        except SourceDownloadError:
+            _save_meta(
+                resolved_cache,
+                {"abbrv_last_checked": resolved_today.isoformat()},
+            )
+            return CachedSource(
+                path=cache_path, version=cached_version, source="cache"
+            )
+
+    if show_progress:
+        print(
+            "Downloading NLM Medline + JabRef journal abbreviations...",
+            file=sys.stderr,
+        )
+
+    medline_bytes: bytes | None = None
+    jabref_bytes: bytes | None = None
+    version_label = resolved_today.isoformat()
+    errors: list[str] = []
+
+    try:
+        medline_bytes, med_headers = get_fn(MEDLINE_JOURNALS_URL)
+        version_label = med_headers.get("last-modified") or version_label
+    except SourceDownloadError as exc:
+        errors.append(str(exc))
+
+    try:
+        jabref_bytes, _ = get_fn(JABREF_ABBRV_URL)
+    except SourceDownloadError as exc:
+        errors.append(str(exc))
+
+    if medline_bytes is None and jabref_bytes is None:
+        if cache_path.exists():
+            return CachedSource(
+                path=cache_path,
+                version=cached_version,
+                source="cache",
+                warning=(
+                    "Could not refresh journal abbreviations "
+                    f"({'; '.join(errors)}); using cached data."
+                ),
+            )
+        return None
+
+    abbr_df = parse_abbreviations_sources(
+        medline_bytes=medline_bytes,
+        jabref_bytes=jabref_bytes,
+    )
+    _atomic_write_file(
+        cache_path,
+        lambda path: abbr_df.write_parquet(path, compression="zstd"),
+    )
+    _save_meta(
+        resolved_cache,
+        {
+            "abbrv_updated": version_label,
+            "abbrv_last_checked": resolved_today.isoformat(),
+        },
+    )
+    return CachedSource(
+        path=cache_path, version=version_label, source="downloaded"
+    )

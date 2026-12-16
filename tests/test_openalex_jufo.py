@@ -14,10 +14,14 @@ import pytest
 from litbug.bib import parse_bib_string
 from litbug.matcher import match_entries_openalex_jufo
 from litbug.openalex_jufo import (
+    JABREF_ABBRV_URL,
+    MEDLINE_JOURNALS_URL,
     OPENALEX_MANIFEST_URL,
     compute_openalex_quartiles,
+    ensure_abbreviations_parquet,
     ensure_jufo_parquet,
     ensure_openalex_parquet,
+    parse_abbreviations_sources,
     parse_jufo_zip_bytes,
 )
 
@@ -455,3 +459,136 @@ def test_compute_openalex_quartiles_empty_dataframe() -> None:
     assert out.height == 0
     assert "oa_quartile" in out.columns
     assert "oa_issns" in out.columns
+
+
+def test_abbreviations_resolve_sci_rep_and_jabref(
+    tmp_path: pathlib.Path,
+) -> None:
+    medline_sample = (
+        b"--------------------------------------------------------\n"
+        b"JrId: 39356\n"
+        b"JournalTitle: Scientific reports\n"
+        b"MedAbbr: Sci Rep\n"
+        b"ISSN (Print): \n"
+        b"ISSN (Online): 2045-2322\n"
+        b"IsoAbbr: Sci Rep\n"
+        b"NlmId: 101563288\n"
+    )
+    jabref_sample = b'"Mid Tier Medical Journal","Mid Tier Med. J.",""\n'
+
+    def fake_get(url: str) -> tuple[bytes, dict[str, str]]:
+        if url == MEDLINE_JOURNALS_URL:
+            return medline_sample, {"last-modified": "Tue, 15 Dec 2026"}
+        if url == JABREF_ABBRV_URL:
+            return jabref_sample, {}
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    cached = ensure_abbreviations_parquet(
+        cache_dir=tmp_path,
+        today=datetime.date(2026, 12, 16),
+        fetcher=fake_get,
+        show_progress=False,
+    )
+    assert cached is not None
+    assert cached.source == "downloaded"
+    abbr_df = pl.read_parquet(cached.path)
+
+    # Verify Scientific Reports (Sci. Rep.) matches by abbr_issn and
+    # Mid Tier Med. J. matches by abbr_title!
+    oa_df = pl.DataFrame(
+        [
+            {
+                "openalex_id": "https://openalex.org/S10",
+                "oa_title": "Scientific Reports",
+                "oa_alt_titles": [],
+                "oa_type": "journal",
+                "is_core": True,
+                "is_in_doaj": True,
+                "is_preprint_repo": False,
+                "oa_publisher": "Nature Portfolio",
+                "oa_country": "GB",
+                "works_count": 200000,
+                "cited_by_count": 5000000,
+                "two_yr_impact": 5.23,
+                "h_index": 461,
+                "oa_field": "Multidisciplinary",
+                "oa_issns": ["20452322"],
+                "oa_quartile": "Q1",
+            },
+            {
+                "openalex_id": "https://openalex.org/S11",
+                "oa_title": "Mid Tier Medical Journal",
+                "oa_alt_titles": [],
+                "oa_type": "journal",
+                "is_core": True,
+                "is_in_doaj": False,
+                "is_preprint_repo": False,
+                "oa_publisher": "MedPress",
+                "oa_country": "US",
+                "works_count": 500,
+                "cited_by_count": 2000,
+                "two_yr_impact": 3.0,
+                "h_index": 40,
+                "oa_field": "Medicine",
+                "oa_issns": ["33334444"],
+                "oa_quartile": "Q2",
+            },
+        ]
+    )
+    jufo_df = pl.DataFrame(
+        [
+            {
+                "jufo_id": "2001",
+                "jufo_name": "Scientific reports",
+                "jufo_alt_titles": [],
+                "jufo_issns": ["20452322"],
+                "jufo_level": 1,
+                "norway_level": 1,
+                "jufo_type": "Lehti/Sarja",
+                "jufo_country": "UNITED KINGDOM",
+                "jufo_publisher": "Nature Portfolio",
+            }
+        ],
+        schema={
+            "jufo_id": pl.String,
+            "jufo_name": pl.String,
+            "jufo_alt_titles": pl.List(pl.String),
+            "jufo_issns": pl.List(pl.String),
+            "jufo_level": pl.Int8,
+            "norway_level": pl.Int8,
+            "jufo_type": pl.String,
+            "jufo_country": pl.String,
+            "jufo_publisher": pl.String,
+        },
+    )
+
+    bib = """
+    @article{Endo2016-wq,
+      author = {Endo, Akira},
+      title = {Targeted mutagenesis},
+      journal = {Sci. Rep.},
+      year = {2016}
+    }
+    @article{jab2024,
+      author = {Jane},
+      title = {Medical Study},
+      journal = {Mid Tier Med. J.},
+      year = {2024}
+    }
+    """
+    entries = parse_bib_string(bib).entries
+    res = match_entries_openalex_jufo(
+        entries, oa_df, jufo_df, abbreviations_df=abbr_df
+    )
+    by_key = {row["cite_key"]: row for row in res.iter_rows(named=True)}
+
+    assert by_key["Endo2016-wq"]["oa_title"] == "Scientific Reports"
+    assert by_key["Endo2016-wq"]["oa_quartile"] == "Q1"
+    assert by_key["Endo2016-wq"]["oa_match_method"] == "abbr_issn"
+    assert by_key["Endo2016-wq"]["jufo_level"] == 1
+    assert by_key["Endo2016-wq"]["low_quality"] == 0
+
+    assert by_key["jab2024"]["oa_title"] == "Mid Tier Medical Journal"
+    assert by_key["jab2024"]["oa_match_method"] == "abbr_title"
+
+    assert parse_abbreviations_sources().height == 0
