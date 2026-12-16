@@ -3,17 +3,30 @@
 from __future__ import annotations
 
 import datetime
+import json
 import pathlib
+import urllib.error
+import urllib.request
 
 import pytest
 
 from litbug.scimago import (
+    METADATA_FILENAME,
     ScimagoDownloadError,
     detect_csv_year,
+    download_scimago_csv,
     ensure_scimago_csv,
     import_scimago_csv,
     load_scimago_dataframe,
+    resolve_local_scimago_csv,
     validate_scimago_csv,
+)
+
+SAMPLE_CSV_2023 = (
+    "Rank;Sourceid;Title;Type;Issn;SJR;SJR Best Quartile;H index;"
+    "Total Docs. (2023);Publisher;Country\n"
+    '1;100;Nature;journal;"00280836, 14764687";17,900;Q1;1350;2400;'
+    "Nature Research;United Kingdom\n"
 )
 
 SAMPLE_CSV_2024 = (
@@ -56,7 +69,6 @@ def test_validate_scimago_csv_accepts_valid_csv() -> None:
 
 
 def test_ensure_scimago_downloads_newer_year(tmp_path: pathlib.Path) -> None:
-    # Seed cache with 2024 data checked yesterday.
     old_file = tmp_path / "scimago_2024.csv"
     old_file.write_text(SAMPLE_CSV_2024, encoding="utf-8")
 
@@ -65,10 +77,10 @@ def test_ensure_scimago_downloads_newer_year(tmp_path: pathlib.Path) -> None:
     def fake_fetcher(year: int) -> bytes:
         requested.append(year)
         if year == 2026:
-            raise ScimagoDownloadError("Not released yet")
+            raise ScimagoDownloadError("Not released yet", retryable=True)
         if year == 2025:
             return SAMPLE_CSV_2025.encode("utf-8")
-        raise ScimagoDownloadError("Unexpected year")
+        raise ScimagoDownloadError("Unexpected year", retryable=False)
 
     dataset = ensure_scimago_csv(
         cache_dir=tmp_path,
@@ -79,6 +91,10 @@ def test_ensure_scimago_downloads_newer_year(tmp_path: pathlib.Path) -> None:
     assert dataset.year == 2025
     assert dataset.source == "downloaded"
     assert (tmp_path / "scimago_2025.csv").exists()
+
+    # Metadata stores only last_checked.
+    meta = json.loads((tmp_path / METADATA_FILENAME).read_text())
+    assert meta == {"last_checked": "2026-05-10"}
 
     # Subsequent call on the same day should hit cache without fetching.
     requested.clear()
@@ -92,24 +108,98 @@ def test_ensure_scimago_downloads_newer_year(tmp_path: pathlib.Path) -> None:
     assert cached.source == "cache"
 
 
-def test_ensure_scimago_falls_back_to_cache_on_challenge(
+def test_ensure_scimago_stops_immediately_on_non_retryable_error(
     tmp_path: pathlib.Path,
 ) -> None:
-    old_file = tmp_path / "scimago_2024.csv"
+    old_file = tmp_path / "scimago_2015.csv"
     old_file.write_text(SAMPLE_CSV_2024, encoding="utf-8")
 
+    requested: list[int] = []
+
     def blocked_fetcher(year: int) -> bytes:
-        raise ScimagoDownloadError(f"HTTP 403 Cloudflare challenge for {year}")
+        requested.append(year)
+        raise ScimagoDownloadError(
+            f"HTTP 403 Cloudflare challenge for {year}", retryable=False
+        )
 
     dataset = ensure_scimago_csv(
         cache_dir=tmp_path,
         today=datetime.date(2026, 6, 1),
         fetcher=blocked_fetcher,
     )
-    assert dataset.year == 2024
+    assert requested == [2026]
+    assert dataset.year == 2015
     assert dataset.source == "cache"
     assert dataset.warning is not None
     assert "Cloudflare" in dataset.warning
+
+
+def test_ensure_scimago_clamps_lookback_for_old_cache(
+    tmp_path: pathlib.Path,
+) -> None:
+    old_file = tmp_path / "scimago_2015.csv"
+    old_file.write_text(SAMPLE_CSV_2024, encoding="utf-8")
+
+    requested: list[int] = []
+
+    def missing_fetcher(year: int) -> bytes:
+        requested.append(year)
+        raise ScimagoDownloadError(f"HTTP 404 for {year}", retryable=True)
+
+    ensure_scimago_csv(
+        cache_dir=tmp_path,
+        today=datetime.date(2026, 6, 1),
+        fetcher=missing_fetcher,
+    )
+    assert requested == [2026, 2025, 2024, 2023]
+
+
+def test_pinned_year_does_not_suppress_daily_update_check(
+    tmp_path: pathlib.Path,
+) -> None:
+    (tmp_path / "scimago_2024.csv").write_text(
+        SAMPLE_CSV_2024, encoding="utf-8"
+    )
+    today = datetime.date(2026, 6, 1)
+
+    pinned = ensure_scimago_csv(
+        cache_dir=tmp_path,
+        year=2023,
+        today=today,
+        fetcher=lambda _y: SAMPLE_CSV_2023.encode("utf-8"),
+    )
+    assert pinned.year == 2023
+    assert not (tmp_path / METADATA_FILENAME).exists()
+
+    latest = ensure_scimago_csv(
+        cache_dir=tmp_path,
+        today=today,
+        fetcher=lambda y: (
+            SAMPLE_CSV_2025.encode("utf-8")
+            if y == 2025
+            else (_ for _ in ()).throw(ScimagoDownloadError("404"))
+        ),
+    )
+    assert latest.year == 2025
+    assert latest.source == "downloaded"
+
+
+def test_download_scimago_handles_missing_http_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_urlopen(*_args: object, **_kwargs: object) -> object:
+        raise urllib.error.HTTPError(
+            url="https://www.scimagojr.com/journalrank.php?year=2025&out=xls",
+            code=403,
+            msg="Forbidden",
+            hdrs=None,  # type: ignore[arg-type]
+            fp=None,
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(ScimagoDownloadError) as exc_info:
+        download_scimago_csv(2025)
+    assert not exc_info.value.retryable
 
 
 def test_import_and_load_scimago_dataframe(tmp_path: pathlib.Path) -> None:
@@ -128,5 +218,21 @@ def test_import_and_load_scimago_dataframe(tmp_path: pathlib.Path) -> None:
     assert sjr_vals[1] == pytest.approx(0.45)
     assert sjr_vals[2] is None
     assert df.get_column("sjr_quartile").to_list() == ["Q1", "Q3", None]
-    # Leading zero preserved on ISSN string.
     assert df.get_column("scimago_issn_raw").to_list()[2] == "00012345"
+
+
+def test_load_scimago_without_quartile_column_and_filename_year(
+    tmp_path: pathlib.Path,
+) -> None:
+    csv_path = tmp_path / "scimagojr_2025.csv"
+    csv_path.write_text(
+        "Rank;Title;Issn;SJR\n1;Nature;00280836;19,123\n",
+        encoding="utf-8",
+    )
+    dataset = resolve_local_scimago_csv(csv_path)
+    assert dataset.year == 2025
+
+    df = load_scimago_dataframe(csv_path)
+    assert df.height == 1
+    assert df.get_column("sjr_quartile").to_list() == [None]
+    assert df.get_column("sjr").to_list()[0] == pytest.approx(19.123)

@@ -22,6 +22,7 @@ SAMPLE_SCIMAGO = (
     "4;103;Small Field Quarterly;journal;99990001;0,180;Q4;10;20;"
     "Tiny Press;UK\n"
     "5;104;Brand New Journal;journal;88880002;-;-;2;12;Fresh Press;USA\n"
+    "6;105;Marshall-Hall Review;journal;77770003;1,500;Q1;80;100;Press;UK\n"
 )
 
 SAMPLE_BIB = r"""
@@ -36,6 +37,13 @@ SAMPLE_BIB = r"""
   doi = {10.1038/s41586-024-00001-1}
 }
 
+@article{parens2024nature,
+  author = {Nora Parens},
+  title = {Title Fallback Without ISSN},
+  journal = {Nature (London)},
+  year = {2024}
+}
+
 @article{doe2023neuro,
   author = {Jane Doe},
   title = {Cortical Dynamics},
@@ -48,6 +56,13 @@ SAMPLE_BIB = r"""
   title = {Methods in Science},
   journal = {Science \& Technology Studies},
   date = {2022-04-15}
+}
+
+@article{hall2024review,
+  author = {Robin Hall},
+  title = {Not a HAL Preprint},
+  journal = {Marshall-Hall Review},
+  year = {2024}
 }
 
 @article{low2021q4,
@@ -77,6 +92,13 @@ SAMPLE_BIB = r"""
   year = {2025},
   eprint = {2501.12345},
   archivePrefix = {arXiv}
+}
+
+@misc{hal2025pre,
+  author = {Luc HAL},
+  title = {French Preprint},
+  year = {2025},
+  note = {hal-01234567}
 }
 
 @article{biorxiv2025,
@@ -109,12 +131,20 @@ def test_normalize_journal_name() -> None:
 
 
 def test_parse_bib_and_preprint_detection() -> None:
-    entries = parse_bib_string(SAMPLE_BIB)
-    by_key = {entry.cite_key: entry for entry in entries}
+    parsed = parse_bib_string(SAMPLE_BIB)
+    assert parsed.failed_lines == ()
+    by_key = {entry.cite_key: entry for entry in parsed.entries}
 
     # Published article with retained eprint should NOT be treated as preprint.
     assert not by_key["smith2024nature"].is_preprint
     assert by_key["smith2024nature"].issns == ("00280836",)
+
+    # 'Marshall-Hall Review' must NOT trigger HAL preprint detection.
+    assert not by_key["hall2024review"].is_preprint
+
+    # Actual HAL ID should trigger HAL preprint detection.
+    assert by_key["hal2025pre"].is_preprint
+    assert by_key["hal2025pre"].preprint_source == "HAL"
 
     assert by_key["lee2022sts"].year == "2022"
     assert by_key["lee2022sts"].venue == "Science & Technology Studies"
@@ -129,6 +159,17 @@ def test_parse_bib_and_preprint_detection() -> None:
     assert by_key["draft2026"].preprint_source == "Unpublished"
 
 
+def test_parse_bib_reports_malformed_entry_lines() -> None:
+    broken = (
+        "@article{good1, title={Ok}, journal={Nature}, year={2024}}\n"
+        "@article{bad1, title={Unclosed}\n"
+        "@article{good2, title={Also Ok}, journal={Science}, year={2025}}\n"
+    )
+    parsed = parse_bib_string(broken)
+    assert [e.cite_key for e in parsed.entries] == ["good1", "good2"]
+    assert parsed.failed_lines == (2,)
+
+
 def test_match_entries_default_gt_q1_and_preprints_excluded(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -136,8 +177,8 @@ def test_match_entries_default_gt_q1_and_preprints_excluded(
     scimago_path.write_text(SAMPLE_SCIMAGO, encoding="utf-8")
     scimago_df = load_scimago_dataframe(scimago_path)
 
-    entries = parse_bib_string(SAMPLE_BIB)
-    results = match_entries(entries, scimago_df)
+    parsed = parse_bib_string(SAMPLE_BIB)
+    results = match_entries(parsed.entries, scimago_df)
     by_key = {row["cite_key"]: row for row in results.iter_rows(named=True)}
 
     # Q1 matched by ISSN -> low_quality = 0.
@@ -145,10 +186,20 @@ def test_match_entries_default_gt_q1_and_preprints_excluded(
     assert by_key["smith2024nature"]["sjr_quartile"] == "Q1"
     assert by_key["smith2024nature"]["low_quality"] == 0
 
+    # Q1 matched via Pass 3 (parenthesis-stripped title fallback).
+    assert by_key["parens2024nature"]["match_method"] == "title_no_parens"
+    assert by_key["parens2024nature"]["sjr_quartile"] == "Q1"
+    assert by_key["parens2024nature"]["low_quality"] == 0
+
     # Q1 matched by normalized title (leading 'The' stripped): low_quality=0.
     assert by_key["doe2023neuro"]["match_method"] == "title"
     assert by_key["doe2023neuro"]["sjr_quartile"] == "Q1"
     assert by_key["doe2023neuro"]["low_quality"] == 0
+
+    # Marshall-Hall Review matched as Q1, not a HAL preprint.
+    assert by_key["hall2024review"]["status"] == "Ranked"
+    assert by_key["hall2024review"]["sjr_quartile"] == "Q1"
+    assert by_key["hall2024review"]["low_quality"] == 0
 
     # Q2 -> worse than Q1 -> low_quality = 1.
     assert by_key["lee2022sts"]["sjr_quartile"] == "Q2"
@@ -167,7 +218,7 @@ def test_match_entries_default_gt_q1_and_preprints_excluded(
     assert by_key["missing2020"]["low_quality"] == 1
 
     # Preprints excluded from low_quality by default -> low_quality = 0.
-    for key in ("arxiv2025pre", "biorxiv2025", "draft2026"):
+    for key in ("arxiv2025pre", "hal2025pre", "biorxiv2025", "draft2026"):
         assert by_key[key]["status"] == "Preprint"
         assert by_key[key]["is_preprint"] == 1
         assert by_key[key]["low_quality"] == 0
@@ -177,7 +228,7 @@ def test_match_entries_options(tmp_path: pathlib.Path) -> None:
     scimago_path = tmp_path / "scimago_2025.csv"
     scimago_path.write_text(SAMPLE_SCIMAGO, encoding="utf-8")
     scimago_df = load_scimago_dataframe(scimago_path)
-    entries = parse_bib_string(SAMPLE_BIB)
+    entries = parse_bib_string(SAMPLE_BIB).entries
 
     # Allow Q2 and flag preprints as low quality.
     results = match_entries(

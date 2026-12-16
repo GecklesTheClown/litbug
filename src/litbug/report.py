@@ -5,8 +5,11 @@ from __future__ import annotations
 import datetime
 import html
 import pathlib
+import re
 
 import polars as pl
+
+_DOI_PREFIX_RE = re.compile(r"^doi:\s*", re.IGNORECASE)
 
 
 def write_csv_report(df: pl.DataFrame, output_path: pathlib.Path) -> None:
@@ -21,7 +24,7 @@ def write_csv_report(df: pl.DataFrame, output_path: pathlib.Path) -> None:
 
 
 def summarize_results(df: pl.DataFrame) -> dict[str, int]:
-    """Computes summary counts for terminal and HTML display.
+    """Computes summary counts in a single Polars pass.
 
     Args:
         df: Matched results DataFrame from ``match_entries``.
@@ -29,31 +32,51 @@ def summarize_results(df: pl.DataFrame) -> dict[str, int]:
     Returns:
         Dictionary of summary counts.
     """
-    total = df.height
-    q_counts = {
-        q: df.filter(pl.col("sjr_quartile") == q).height
-        for q in ("Q1", "Q2", "Q3", "Q4")
-    }
-    preprints = df.filter(pl.col("is_preprint") == 1).height
-    unranked = df.filter(pl.col("status") == "Unranked").height
-    not_found = df.filter(pl.col("status") == "Not Found").height
-    low_quality = (
-        df.filter(pl.col("low_quality") == 1).height
-        if "low_quality" in df.columns
-        else 0
-    )
+    if df.height == 0:
+        return {
+            "total": 0,
+            "Q1": 0,
+            "Q2": 0,
+            "Q3": 0,
+            "Q4": 0,
+            "preprints": 0,
+            "unranked": 0,
+            "not_found": 0,
+            "low_quality": 0,
+        }
 
+    exprs = [
+        (pl.col("sjr_quartile") == "Q1").sum().alias("Q1"),
+        (pl.col("sjr_quartile") == "Q2").sum().alias("Q2"),
+        (pl.col("sjr_quartile") == "Q3").sum().alias("Q3"),
+        (pl.col("sjr_quartile") == "Q4").sum().alias("Q4"),
+        (pl.col("is_preprint") == 1).sum().alias("preprints"),
+        (pl.col("status") == "Unranked").sum().alias("unranked"),
+        (pl.col("status") == "Not Found").sum().alias("not_found"),
+    ]
+    if "low_quality" in df.columns:
+        exprs.append((pl.col("low_quality") == 1).sum().alias("low_quality"))
+
+    row = df.select(exprs).row(0, named=True)
     return {
-        "total": total,
-        "Q1": q_counts["Q1"],
-        "Q2": q_counts["Q2"],
-        "Q3": q_counts["Q3"],
-        "Q4": q_counts["Q4"],
-        "preprints": preprints,
-        "unranked": unranked,
-        "not_found": not_found,
-        "low_quality": low_quality,
+        "total": df.height,
+        "Q1": int(row["Q1"] or 0),
+        "Q2": int(row["Q2"] or 0),
+        "Q3": int(row["Q3"] or 0),
+        "Q4": int(row["Q4"] or 0),
+        "preprints": int(row["preprints"] or 0),
+        "unranked": int(row["unranked"] or 0),
+        "not_found": int(row["not_found"] or 0),
+        "low_quality": int(row.get("low_quality") or 0),
     }
+
+
+def _normalize_doi_url(doi: str) -> str:
+    """Converts a raw DOI string or URL into a clean HTTPS link."""
+    cleaned = _DOI_PREFIX_RE.sub("", doi.strip())
+    if cleaned.lower().startswith(("http://", "https://")):
+        return cleaned
+    return f"https://doi.org/{cleaned.lstrip('/')}"
 
 
 def _esc(value: object) -> str:
@@ -102,6 +125,8 @@ def render_html_report(
     scimago_year: int | None,
     min_quartile: str,
     flag_preprints: bool,
+    summary: dict[str, int] | None = None,
+    failed_lines: tuple[int, ...] = (),
 ) -> str:
     """Renders a self-contained HTML report string for matched BibTeX entries.
 
@@ -111,11 +136,14 @@ def render_html_report(
         scimago_year: Year of the SCImago dataset used, if known.
         min_quartile: Configured acceptable quartile threshold (e.g. ``Q1``).
         flag_preprints: Whether preprints were flagged as low quality.
+        summary: Optional precomputed summary dict from ``summarize_results``.
+        failed_lines: Optional 1-based starting lines of malformed BibTeX blocks
+            skipped during parsing.
 
     Returns:
         Complete HTML5 document string.
     """
-    summary = summarize_results(df)
+    counts = summary if summary is not None else summarize_results(df)
     has_low_quality = "low_quality" in df.columns
     generated_at = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     year_label = str(scimago_year) if scimago_year else "Unknown"
@@ -123,21 +151,21 @@ def render_html_report(
         "preprints flagged" if flag_preprints else "preprints excluded"
     )
     low_pct = (
-        f"{(summary['low_quality'] / summary['total']) * 100:.1f}%"
-        if summary["total"] > 0
+        f"{(counts['low_quality'] / counts['total']) * 100:.1f}%"
+        if counts["total"] > 0
         else "0.0%"
     )
 
     cards = [
-        ("Total Entries", str(summary["total"]), "card-neutral"),
-        ("Q1", str(summary["Q1"]), "card-q1"),
-        ("Q2", str(summary["Q2"]), "card-q2"),
-        ("Q3", str(summary["Q3"]), "card-q3"),
-        ("Q4", str(summary["Q4"]), "card-q4"),
-        ("Preprints", str(summary["preprints"]), "card-preprint"),
+        ("Total Entries", str(counts["total"]), "card-neutral"),
+        ("Q1", str(counts["Q1"]), "card-q1"),
+        ("Q2", str(counts["Q2"]), "card-q2"),
+        ("Q3", str(counts["Q3"]), "card-q3"),
+        ("Q4", str(counts["Q4"]), "card-q4"),
+        ("Preprints", str(counts["preprints"]), "card-preprint"),
         (
             "Unranked / Missing",
-            str(summary["unranked"] + summary["not_found"]),
+            str(counts["unranked"] + counts["not_found"]),
             "card-muted",
         ),
     ]
@@ -145,7 +173,7 @@ def render_html_report(
         cards.append(
             (
                 f"Low Quality (> {min_quartile.upper()})",
-                f"{summary['low_quality']} ({low_pct})",
+                f"{counts['low_quality']} ({low_pct})",
                 "card-low",
             )
         )
@@ -158,6 +186,18 @@ def render_html_report(
         for label, val, cls in cards
     )
 
+    warning_banner = ""
+    if failed_lines:
+        lines_str = ", ".join(str(line) for line in failed_lines)
+        warning_banner = (
+            '<div class="warning-banner">'
+            f"Warning: {len(failed_lines)} malformed BibTeX "
+            f"{'entry was' if len(failed_lines) == 1 else 'entries were'} "
+            f"skipped (line{'s' if len(failed_lines) > 1 else ''}: "
+            f"{_esc(lines_str)})."
+            "</div>"
+        )
+
     rows_html: list[str] = []
     for row in df.iter_rows(named=True):
         quartile = row["sjr_quartile"] or ""
@@ -168,11 +208,7 @@ def render_html_report(
         doi = row["doi"] or ""
         title_text = _esc(row["title"] or "(Untitled)")
         if doi:
-            doi_url = (
-                doi
-                if doi.startswith("http")
-                else f"https://doi.org/{doi.lstrip('/')}"
-            )
+            doi_url = _normalize_doi_url(doi)
             title_cell = (
                 f'<a href="{_esc(doi_url)}" target="_blank" '
                 f'rel="noopener noreferrer">{title_text}</a>'
@@ -266,6 +302,15 @@ def render_html_report(
     header {{ margin-bottom: 20px; }}
     h1 {{ margin: 0 0 6px; font-size: 1.6rem; }}
     .meta {{ color: var(--muted); font-size: 0.9rem; }}
+    .warning-banner {{
+      margin-top: 12px;
+      padding: 10px 14px;
+      border-radius: 8px;
+      background: var(--q3-bg);
+      color: var(--q3);
+      font-size: 0.88rem;
+      font-weight: 500;
+    }}
     .cards {{
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
@@ -381,6 +426,7 @@ def render_html_report(
         {_esc(subtitle_rule)} &middot;
         Generated: {_esc(generated_at)}
       </div>
+      {warning_banner}
     </header>
 
     <section class="cards">
@@ -511,6 +557,8 @@ def write_html_report(
     scimago_year: int | None,
     min_quartile: str,
     flag_preprints: bool,
+    summary: dict[str, int] | None = None,
+    failed_lines: tuple[int, ...] = (),
 ) -> None:
     """Writes a self-contained HTML journal ranking report to disk.
 
@@ -521,6 +569,8 @@ def write_html_report(
         scimago_year: SCImago ranking year used, if known.
         min_quartile: Acceptable quartile threshold.
         flag_preprints: Whether preprints were flagged as low quality.
+        summary: Optional precomputed summary dict from ``summarize_results``.
+        failed_lines: Optional 1-based starting lines of skipped BibTeX blocks.
     """
     output_path.parent.mkdir(parents=True, exist_ok=True)
     document = render_html_report(
@@ -529,5 +579,7 @@ def write_html_report(
         scimago_year=scimago_year,
         min_quartile=min_quartile,
         flag_preprints=flag_preprints,
+        summary=summary,
+        failed_lines=failed_lines,
     )
     output_path.write_text(document, encoding="utf-8")

@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import re
+import tempfile
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -27,7 +28,22 @@ _YEAR_FILENAME_RE = re.compile(r"(19\d{2}|20\d{2})")
 
 
 class ScimagoDownloadError(RuntimeError):
-    """Raised when SCImago CSV data cannot be downloaded or validated."""
+    """Raised when SCImago CSV data cannot be downloaded or validated.
+
+    Attributes:
+        retryable: Whether trying an older year may still succeed.
+    """
+
+    def __init__(self, message: str, *, retryable: bool = True) -> None:
+        """Initializes the download error.
+
+        Args:
+            message: Human-readable explanation of the failure.
+            retryable: False for site-wide errors (like HTTP 403 or network
+                outages) where probing older years is pointless.
+        """
+        super().__init__(message)
+        self.retryable = retryable
 
 
 @dataclasses.dataclass(frozen=True)
@@ -71,16 +87,21 @@ def detect_csv_year(header_line: str) -> int | None:
     return None
 
 
+def _infer_filename_year(path: pathlib.Path) -> int | None:
+    match = _YEAR_FILENAME_RE.search(path.name)
+    return int(match.group(1)) if match else None
+
+
 def validate_scimago_csv(raw_bytes: bytes) -> tuple[bool, int | None, str]:
     """Validates that raw bytes look like a SCImago semicolon-delimited CSV.
 
     Args:
-        raw_bytes: Downloaded or local file bytes.
+        raw_bytes: Downloaded or local file bytes (or at least the first line).
 
     Returns:
         A tuple ``(is_valid, detected_year, error_reason)``.
     """
-    if not raw_bytes or len(raw_bytes) < 20:
+    if not raw_bytes or len(raw_bytes) < 10:
         return False, None, "Response is empty or too short to be a CSV."
 
     first_line = raw_bytes.splitlines()[0].decode("utf-8", errors="replace")
@@ -131,19 +152,26 @@ def download_scimago_csv(year: int, timeout: float = 30.0) -> bytes:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.read()
     except urllib.error.HTTPError as exc:
-        if exc.code == 403 and exc.headers.get("cf-mitigated"):
+        if (
+            exc.code == 403
+            and exc.headers is not None
+            and exc.headers.get("cf-mitigated")
+        ):
             raise ScimagoDownloadError(
                 f"SCImago returned HTTP 403 (Cloudflare challenge) for {url}. "
                 "Download the CSV manually in your browser and pass it via "
                 "'--scimago-csv <file>' or cache it with "
-                "'litbug import <file>'."
+                "'litbug import <file>'.",
+                retryable=False,
             ) from exc
         raise ScimagoDownloadError(
-            f"HTTP {exc.code} while downloading {url}: {exc.reason}"
+            f"HTTP {exc.code} while downloading {url}: {exc.reason}",
+            retryable=exc.code == 404,
         ) from exc
     except urllib.error.URLError as exc:
         raise ScimagoDownloadError(
-            f"Network error while downloading {url}: {exc.reason}"
+            f"Network error while downloading {url}: {exc.reason}",
+            retryable=False,
         ) from exc
 
 
@@ -155,30 +183,53 @@ def _cache_csv_path(cache_dir: pathlib.Path, year: int) -> pathlib.Path:
     return cache_dir / f"scimago_{year}.csv"
 
 
-def _load_metadata(cache_dir: pathlib.Path) -> dict[str, object]:
+def _atomic_write_bytes(dest_path: pathlib.Path, data: bytes) -> None:
+    """Writes bytes via a temporary file and atomic ``os.replace``."""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: pathlib.Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=dest_path.parent,
+            prefix=f".{dest_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = pathlib.Path(handle.name)
+            handle.write(data)
+        os.replace(tmp_path, dest_path)
+    except BaseException:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _write_cached_csv(
+    cache_dir: pathlib.Path, year: int, raw_bytes: bytes
+) -> pathlib.Path:
+    dest_path = _cache_csv_path(cache_dir, year)
+    _atomic_write_bytes(dest_path, raw_bytes)
+    return dest_path
+
+
+def _load_last_checked(cache_dir: pathlib.Path) -> str | None:
     meta_path = cache_dir / METADATA_FILENAME
     if not meta_path.exists():
-        return {}
+        return None
     try:
-        return json.loads(meta_path.read_text(encoding="utf-8"))
+        payload = json.loads(meta_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return {}
+        return None
+    value = payload.get("last_checked") if isinstance(payload, dict) else None
+    return str(value) if value else None
 
 
-def _save_metadata(
-    cache_dir: pathlib.Path,
-    latest_year: int,
-    last_checked: str,
-    sha256: str,
-) -> None:
-    cache_dir.mkdir(parents=True, exist_ok=True)
+def _save_last_checked(cache_dir: pathlib.Path, last_checked: str) -> None:
     meta_path = cache_dir / METADATA_FILENAME
-    payload = {
-        "latest_year": latest_year,
-        "last_checked": last_checked,
-        "sha256": sha256,
-    }
-    meta_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    payload = json.dumps({"last_checked": last_checked}, indent=2).encode(
+        "utf-8"
+    )
+    _atomic_write_bytes(meta_path, payload)
 
 
 def find_latest_cached(
@@ -207,6 +258,47 @@ def find_latest_cached(
     return candidates[0]
 
 
+def resolve_local_scimago_csv(
+    csv_path: pathlib.Path,
+    year: int | None = None,
+) -> ScimagoDataset:
+    """Validates a local SCImago CSV file and infers its ranking year.
+
+    Reads only the header line so large local CSVs are not copied into RAM
+    twice before Polars loads them.
+
+    Args:
+        csv_path: Path to the local SCImago CSV file.
+        year: Optional explicit ranking year override.
+
+    Returns:
+        A ``ScimagoDataset`` with ``source="local"``.
+
+    Raises:
+        FileNotFoundError: If ``csv_path`` does not exist.
+        IsADirectoryError: If ``csv_path`` points to a directory.
+        ScimagoDownloadError: If the file header is not a valid SCImago CSV.
+    """
+    if not csv_path.exists():
+        raise FileNotFoundError(f"SCImago CSV not found: {csv_path}")
+    if csv_path.is_dir():
+        raise IsADirectoryError(
+            f"Expected a CSV file, got directory: {csv_path}"
+        )
+
+    with csv_path.open("rb") as handle:
+        header_bytes = handle.readline()
+
+    is_valid, detected_year, reason = validate_scimago_csv(header_bytes)
+    if not is_valid:
+        raise ScimagoDownloadError(
+            f"Invalid SCImago CSV '{csv_path}': {reason}"
+        )
+
+    resolved_year = year or detected_year or _infer_filename_year(csv_path)
+    return ScimagoDataset(year=resolved_year, path=csv_path, source="local")
+
+
 def import_scimago_csv(
     source_path: pathlib.Path,
     cache_dir: pathlib.Path | None = None,
@@ -228,38 +320,152 @@ def import_scimago_csv(
         ScimagoDownloadError: If the file is not a valid SCImago CSV or the
             year cannot be determined.
     """
-    if not source_path.exists():
-        raise FileNotFoundError(f"SCImago CSV not found: {source_path}")
-
-    raw_bytes = source_path.read_bytes()
-    is_valid, detected_year, error_reason = validate_scimago_csv(raw_bytes)
-    if not is_valid:
-        raise ScimagoDownloadError(
-            f"Invalid SCImago CSV '{source_path}': {error_reason}"
-        )
-
-    resolved_year = year or detected_year
-    if resolved_year is None:
-        filename_match = _YEAR_FILENAME_RE.search(source_path.name)
-        if filename_match:
-            resolved_year = int(filename_match.group(1))
-    if resolved_year is None:
+    local_dataset = resolve_local_scimago_csv(source_path, year=year)
+    if local_dataset.year is None:
         raise ScimagoDownloadError(
             "Could not infer the SCImago ranking year from the CSV header or "
             "filename. Please specify '--year YYYY'."
         )
 
     target_dir = cache_dir or get_default_cache_dir()
-    target_dir.mkdir(parents=True, exist_ok=True)
-    dest_path = _cache_csv_path(target_dir, resolved_year)
-    dest_path.write_bytes(raw_bytes)
-    _save_metadata(
-        cache_dir=target_dir,
-        latest_year=resolved_year,
-        last_checked=datetime.date.today().isoformat(),
-        sha256=_sha256_bytes(raw_bytes),
+    dest_path = _write_cached_csv(
+        target_dir, local_dataset.year, source_path.read_bytes()
     )
-    return ScimagoDataset(year=resolved_year, path=dest_path, source="cache")
+    _save_last_checked(target_dir, datetime.date.today().isoformat())
+    return ScimagoDataset(
+        year=local_dataset.year, path=dest_path, source="cache"
+    )
+
+
+def _ensure_pinned_year(
+    cache_dir: pathlib.Path,
+    year: int,
+    force_update: bool,
+    offline: bool,
+    fetch_fn: Callable[[int], bytes],
+) -> ScimagoDataset:
+    """Resolves a pinned SCImago year without touching update metadata."""
+    cached_path = _cache_csv_path(cache_dir, year)
+    if cached_path.exists() and not force_update:
+        return ScimagoDataset(year=year, path=cached_path, source="cache")
+    if offline:
+        raise ScimagoDownloadError(
+            f"SCImago {year} CSV is not cached at {cached_path} and "
+            "--offline was set."
+        )
+    raw_bytes = fetch_fn(year)
+    is_valid, detected_year, reason = validate_scimago_csv(raw_bytes)
+    if not is_valid:
+        raise ScimagoDownloadError(
+            f"Downloaded data for year {year} is invalid: {reason}"
+        )
+    if detected_year is not None and detected_year != year:
+        raise ScimagoDownloadError(
+            f"Requested SCImago year {year}, but server returned data for "
+            f"{detected_year}."
+        )
+    dest_path = _write_cached_csv(cache_dir, year, raw_bytes)
+    return ScimagoDataset(year=year, path=dest_path, source="downloaded")
+
+
+def _ensure_latest_year(
+    cache_dir: pathlib.Path,
+    force_update: bool,
+    offline: bool,
+    today: datetime.date,
+    fetch_fn: Callable[[int], bytes],
+) -> ScimagoDataset:
+    """Checks for a newer SCImago CSV than cached and downloads if available."""
+    cached = find_latest_cached(cache_dir)
+    cached_year = cached[0] if cached else None
+    cached_path = cached[1] if cached else None
+
+    if offline:
+        if cached_path is not None:
+            return ScimagoDataset(
+                year=cached_year, path=cached_path, source="cache"
+            )
+        raise ScimagoDownloadError(
+            "No cached SCImago CSV found and --offline was set. Provide a file "
+            "with '--scimago-csv' or run 'litbug import <file>'."
+        )
+
+    already_current = cached_year is not None and cached_year >= today.year
+    checked_today = _load_last_checked(cache_dir) == today.isoformat()
+    if (
+        cached_path is not None
+        and not force_update
+        and (already_current or checked_today)
+    ):
+        return ScimagoDataset(
+            year=cached_year, path=cached_path, source="cache"
+        )
+
+    cached_hash = (
+        _sha256_bytes(cached_path.read_bytes()) if cached_path else None
+    )
+
+    lookback_floor = today.year - LOOKBACK_YEARS
+    min_year = (
+        max(cached_year + 1, lookback_floor)
+        if cached_year is not None and not force_update
+        else lookback_floor
+    )
+    candidate_years = list(range(today.year, min_year - 1, -1))
+
+    last_error: str | None = None
+    for candidate_year in candidate_years:
+        try:
+            raw_bytes = fetch_fn(candidate_year)
+        except ScimagoDownloadError as exc:
+            last_error = str(exc)
+            if not exc.retryable:
+                break
+            continue
+
+        is_valid, detected_year, reason = validate_scimago_csv(raw_bytes)
+        if not is_valid:
+            last_error = reason
+            if "HTML" in reason:
+                break
+            continue
+
+        actual_year = detected_year or candidate_year
+        new_hash = _sha256_bytes(raw_bytes)
+        if (
+            cached_year is not None
+            and not force_update
+            and (actual_year <= cached_year or new_hash == cached_hash)
+        ):
+            continue
+
+        dest_path = _write_cached_csv(cache_dir, actual_year, raw_bytes)
+        _save_last_checked(cache_dir, today.isoformat())
+        return ScimagoDataset(
+            year=actual_year, path=dest_path, source="downloaded"
+        )
+
+    if cached_path is not None and cached_year is not None:
+        _save_last_checked(cache_dir, today.isoformat())
+        warning = (
+            f"Could not check/download a newer SCImago CSV ({last_error}); "
+            f"using cached {cached_year} data."
+            if last_error
+            else None
+        )
+        return ScimagoDataset(
+            year=cached_year,
+            path=cached_path,
+            source="cache",
+            warning=warning,
+        )
+
+    raise ScimagoDownloadError(
+        last_error
+        or "Could not download a valid SCImago CSV for recent years. "
+        "Download one manually from https://www.scimagojr.com/journalrank.php "
+        "and pass it with '--scimago-csv <file>' or 'litbug import <file>'."
+    )
 
 
 def ensure_scimago_csv(
@@ -296,135 +502,19 @@ def ensure_scimago_csv(
     fetch_fn = fetcher or download_scimago_csv
 
     if year is not None:
-        cached_path = _cache_csv_path(resolved_cache, year)
-        if cached_path.exists() and not force_update:
-            return ScimagoDataset(year=year, path=cached_path, source="cache")
-        if offline:
-            raise ScimagoDownloadError(
-                f"SCImago {year} CSV is not cached at {cached_path} and "
-                "--offline was set."
-            )
-        raw_bytes = fetch_fn(year)
-        is_valid, detected_year, reason = validate_scimago_csv(raw_bytes)
-        if not is_valid:
-            raise ScimagoDownloadError(
-                f"Downloaded data for year {year} is invalid: {reason}"
-            )
-        if detected_year is not None and detected_year != year:
-            raise ScimagoDownloadError(
-                f"Requested SCImago year {year}, but server returned data for "
-                f"{detected_year}."
-            )
-        resolved_cache.mkdir(parents=True, exist_ok=True)
-        cached_path.write_bytes(raw_bytes)
-        _save_metadata(
+        return _ensure_pinned_year(
             cache_dir=resolved_cache,
-            latest_year=year,
-            last_checked=resolved_today.isoformat(),
-            sha256=_sha256_bytes(raw_bytes),
+            year=year,
+            force_update=force_update,
+            offline=offline,
+            fetch_fn=fetch_fn,
         )
-        return ScimagoDataset(year=year, path=cached_path, source="downloaded")
-
-    cached = find_latest_cached(resolved_cache)
-    metadata = _load_metadata(resolved_cache)
-    cached_year = cached[0] if cached else None
-    cached_path = cached[1] if cached else None
-
-    if offline:
-        if cached_path is not None:
-            return ScimagoDataset(
-                year=cached_year, path=cached_path, source="cache"
-            )
-        raise ScimagoDownloadError(
-            "No cached SCImago CSV found and --offline was set. Provide a file "
-            "with '--scimago-csv' or run 'litbug import <file>'."
-        )
-
-    # Skip network check if we already have this year's CSV or checked today.
-    already_current = (
-        cached_year is not None and cached_year >= resolved_today.year
-    )
-    checked_today = metadata.get("last_checked") == resolved_today.isoformat()
-    if (
-        cached_path is not None
-        and not force_update
-        and (already_current or checked_today)
-    ):
-        return ScimagoDataset(
-            year=cached_year, path=cached_path, source="cache"
-        )
-
-    cached_hash = (
-        _sha256_bytes(cached_path.read_bytes()) if cached_path else None
-    )
-
-    min_year = (
-        cached_year + 1
-        if cached_year is not None and not force_update
-        else resolved_today.year - LOOKBACK_YEARS
-    )
-    candidate_years = list(range(resolved_today.year, min_year - 1, -1))
-
-    last_error: str | None = None
-    for candidate_year in candidate_years:
-        try:
-            raw_bytes = fetch_fn(candidate_year)
-        except ScimagoDownloadError as exc:
-            last_error = str(exc)
-            continue
-
-        is_valid, detected_year, reason = validate_scimago_csv(raw_bytes)
-        if not is_valid:
-            last_error = reason
-            continue
-
-        actual_year = detected_year or candidate_year
-        new_hash = _sha256_bytes(raw_bytes)
-        if (
-            cached_year is not None
-            and not force_update
-            and (actual_year <= cached_year or new_hash == cached_hash)
-        ):
-            continue
-
-        resolved_cache.mkdir(parents=True, exist_ok=True)
-        dest_path = _cache_csv_path(resolved_cache, actual_year)
-        dest_path.write_bytes(raw_bytes)
-        _save_metadata(
-            cache_dir=resolved_cache,
-            latest_year=actual_year,
-            last_checked=resolved_today.isoformat(),
-            sha256=new_hash,
-        )
-        return ScimagoDataset(
-            year=actual_year, path=dest_path, source="downloaded"
-        )
-
-    if cached_path is not None and cached_year is not None:
-        _save_metadata(
-            cache_dir=resolved_cache,
-            latest_year=cached_year,
-            last_checked=resolved_today.isoformat(),
-            sha256=cached_hash or "",
-        )
-        warning = (
-            f"Could not check/download a newer SCImago CSV ({last_error}); "
-            f"using cached {cached_year} data."
-            if last_error
-            else None
-        )
-        return ScimagoDataset(
-            year=cached_year,
-            path=cached_path,
-            source="cache",
-            warning=warning,
-        )
-
-    raise ScimagoDownloadError(
-        last_error
-        or "Could not download a valid SCImago CSV for recent years. "
-        "Download one manually from https://www.scimagojr.com/journalrank.php "
-        "and pass it with '--scimago-csv <file>' or 'litbug import <file>'."
+    return _ensure_latest_year(
+        cache_dir=resolved_cache,
+        force_update=force_update,
+        offline=offline,
+        today=resolved_today,
+        fetch_fn=fetch_fn,
     )
 
 
@@ -445,7 +535,6 @@ def load_scimago_dataframe(csv_path: pathlib.Path) -> pl.DataFrame:
     raw_df = pl.read_csv(
         csv_path,
         separator=";",
-        decimal_comma=True,
         encoding="utf8-lossy",
         truncate_ragged_lines=True,
         schema_overrides={
@@ -482,17 +571,16 @@ def load_scimago_dataframe(csv_path: pathlib.Path) -> pl.DataFrame:
         .alias("sjr")
     )
 
-    quartile_expr = (
-        pl.when(
-            pl.col("SJR Best Quartile")
-            .cast(pl.String)
-            .str.strip_chars()
-            .is_in(["Q1", "Q2", "Q3", "Q4"])
+    if "SJR Best Quartile" in columns:
+        quartile_col = pl.col("SJR Best Quartile").cast(pl.String).str
+        quartile_expr = (
+            pl.when(quartile_col.strip_chars().is_in(["Q1", "Q2", "Q3", "Q4"]))
+            .then(quartile_col.strip_chars())
+            .otherwise(pl.lit(None, dtype=pl.String))
+            .alias("sjr_quartile")
         )
-        .then(pl.col("SJR Best Quartile").cast(pl.String).str.strip_chars())
-        .otherwise(pl.lit(None, dtype=pl.String))
-        .alias("sjr_quartile")
-    )
+    else:
+        quartile_expr = pl.lit(None, dtype=pl.String).alias("sjr_quartile")
 
     return raw_df.select(
         [

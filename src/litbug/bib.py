@@ -13,6 +13,7 @@ _LATEX_CONVERTER = LatexNodes2Text()
 _WHITESPACE_RE = re.compile(r"\s+")
 _YEAR_RE = re.compile(r"\b(1[5-9]\d{2}|20\d{2})\b")
 _ISSN_TOKEN_RE = re.compile(r"\b(\d{4})-?(\d{3}[\dXx])\b")
+_HAL_ID_RE = re.compile(r"\bhal-\d+", re.IGNORECASE)
 
 # Known preprint servers keyed by lowercase substring -> display label.
 _PREPRINT_SERVERS: tuple[tuple[str, str], ...] = (
@@ -32,7 +33,8 @@ _PREPRINT_SERVERS: tuple[tuple[str, str], ...] = (
     ("osf.io", "OSF Preprints"),
     ("preprints.org", "Preprints.org"),
     ("authorea", "Authorea"),
-    ("hal-", "HAL"),
+    ("hal.science", "HAL"),
+    ("hal.archives-ouvertes.fr", "HAL"),
 )
 
 _PREPRINT_DOI_PREFIXES: tuple[tuple[str, str], ...] = (
@@ -90,6 +92,20 @@ class BibEntry:
     preprint_source: str | None
 
 
+@dataclasses.dataclass(frozen=True)
+class BibParseResult:
+    """Result of parsing a BibTeX document.
+
+    Attributes:
+        entries: Successfully parsed entries in document order.
+        failed_lines: 1-based starting line numbers of malformed BibTeX blocks
+            that ``bibtexparser`` could not parse.
+    """
+
+    entries: list[BibEntry]
+    failed_lines: tuple[int, ...] = ()
+
+
 def clean_latex_text(value: str | None) -> str:
     """Converts common LaTeX escapes/braces to plain Unicode text.
 
@@ -133,6 +149,8 @@ def _match_preprint_server(text: str) -> str | None:
     for needle, label in _PREPRINT_SERVERS:
         if needle in lower:
             return label
+    if _HAL_ID_RE.search(text):
+        return "HAL"
     return None
 
 
@@ -218,14 +236,15 @@ def _extract_year(fields: dict[str, str]) -> str:
     return ""
 
 
-def parse_bib_string(content: str) -> list[BibEntry]:
-    """Parses BibTeX content from a string into normalized ``BibEntry`` records.
+def parse_bib_string(content: str) -> BibParseResult:
+    """Parses BibTeX content from a string into a ``BibParseResult``.
 
     Args:
         content: Raw BibTeX document text.
 
     Returns:
-        List of ``BibEntry`` objects in document order.
+        ``BibParseResult`` with parsed ``BibEntry`` records and 1-based line
+        numbers of any malformed blocks that failed to parse.
     """
     library = bibtexparser.parse_string(content)
     entries: list[BibEntry] = []
@@ -284,22 +303,30 @@ def parse_bib_string(content: str) -> list[BibEntry]:
             )
         )
 
-    return entries
+    failed_lines = tuple(
+        block.start_line + 1 for block in library.failed_blocks
+    )
+    return BibParseResult(entries=entries, failed_lines=failed_lines)
 
 
-def parse_bib_file(bib_path: pathlib.Path) -> list[BibEntry]:
-    """Reads and parses a ``.bib`` file into normalized ``BibEntry`` records.
+def parse_bib_file(bib_path: pathlib.Path) -> BibParseResult:
+    """Reads and parses a ``.bib`` file into a ``BibParseResult``.
 
     Args:
         bib_path: Path to the BibTeX file.
 
     Returns:
-        List of ``BibEntry`` objects in document order.
+        ``BibParseResult`` containing parsed entries and any failed block lines.
 
     Raises:
         FileNotFoundError: If ``bib_path`` does not exist.
+        IsADirectoryError: If ``bib_path`` is a directory.
     """
     if not bib_path.exists():
         raise FileNotFoundError(f"BibTeX file not found: {bib_path}")
+    if bib_path.is_dir():
+        raise IsADirectoryError(
+            f"Expected a BibTeX file, got directory: {bib_path}"
+        )
     content = bib_path.read_text(encoding="utf-8", errors="replace")
     return parse_bib_string(content)

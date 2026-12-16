@@ -16,6 +16,18 @@ QUARTILE_RANK: dict[str, int] = {
     "Q4": 4,
 }
 
+_MATCH_SCHEMA: dict[str, pl.DataType] = {
+    "scimago_title": pl.String,
+    "scimago_rank": pl.Int64,
+    "sjr": pl.Float64,
+    "sjr_quartile": pl.String,
+    "h_index": pl.Int64,
+    "scimago_type": pl.String,
+    "publisher": pl.String,
+    "country": pl.String,
+}
+_MATCH_COLS: list[str] = list(_MATCH_SCHEMA)
+
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _TRAILING_PARENS_RE = re.compile(r"\s*\([^)]*\)\s*$")
 _ISSN_CLEAN_RE = re.compile(r"[^0-9X]")
@@ -105,19 +117,7 @@ def _build_issn_lookup(ranked_scimago: pl.DataFrame) -> pl.DataFrame:
         .explode("match_issn")
         .filter(pl.col("match_issn").is_not_null())
         .unique(subset=["match_issn"], keep="first")
-        .select(
-            [
-                "match_issn",
-                "scimago_title",
-                "scimago_rank",
-                "sjr",
-                "sjr_quartile",
-                "h_index",
-                "scimago_type",
-                "publisher",
-                "country",
-            ]
-        )
+        .select(["match_issn", *_MATCH_COLS])
     )
 
 
@@ -126,19 +126,7 @@ def _build_title_lookup(ranked_scimago: pl.DataFrame) -> pl.DataFrame:
     return (
         ranked_scimago.filter(pl.col("norm_title") != "")
         .unique(subset=["norm_title"], keep="first")
-        .select(
-            [
-                "norm_title",
-                "scimago_title",
-                "scimago_rank",
-                "sjr",
-                "sjr_quartile",
-                "h_index",
-                "scimago_type",
-                "publisher",
-                "country",
-            ]
-        )
+        .select(["norm_title", *_MATCH_COLS])
     )
 
 
@@ -238,26 +226,9 @@ def match_entries(
     issn_lookup = _build_issn_lookup(ranked_scimago)
     title_lookup = _build_title_lookup(ranked_scimago)
 
-    match_cols = [
-        "scimago_title",
-        "scimago_rank",
-        "sjr",
-        "sjr_quartile",
-        "h_index",
-        "scimago_type",
-        "publisher",
-        "country",
-    ]
     empty_match_schema = {
         "row_id": pl.Int64,
-        "scimago_title": pl.String,
-        "scimago_rank": pl.Int64,
-        "sjr": pl.Float64,
-        "sjr_quartile": pl.String,
-        "h_index": pl.Int64,
-        "scimago_type": pl.String,
-        "publisher": pl.String,
-        "country": pl.String,
+        **_MATCH_SCHEMA,
         "match_method": pl.String,
     }
 
@@ -286,7 +257,7 @@ def match_entries(
         )
         .unique(subset=["row_id"], keep="first")
         .with_columns(pl.lit("issn").alias("match_method"))
-        .select(["row_id", *match_cols, "match_method"])
+        .select(["row_id", *_MATCH_COLS, "match_method"])
     )
 
     # Pass 2: Match remaining non-preprints by normalized exact title.
@@ -303,7 +274,7 @@ def match_entries(
             how="inner",
         )
         .with_columns(pl.lit("title").alias("match_method"))
-        .select(["row_id", *match_cols, "match_method"])
+        .select(["row_id", *_MATCH_COLS, "match_method"])
     )
 
     # Pass 3: Match remaining by normalized title without trailing parens.
@@ -326,7 +297,7 @@ def match_entries(
             how="inner",
         )
         .with_columns(pl.lit("title_no_parens").alias("match_method"))
-        .select(["row_id", *match_cols, "match_method"])
+        .select(["row_id", *_MATCH_COLS, "match_method"])
     )
 
     non_empty_matches = [

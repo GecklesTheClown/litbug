@@ -15,13 +15,11 @@ from litbug.report import (
     write_html_report,
 )
 from litbug.scimago import (
-    ScimagoDataset,
     ScimagoDownloadError,
-    detect_csv_year,
     ensure_scimago_csv,
     import_scimago_csv,
     load_scimago_dataframe,
-    validate_scimago_csv,
+    resolve_local_scimago_csv,
 )
 
 
@@ -167,20 +165,6 @@ def _build_import_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _resolve_local_scimago(csv_path: pathlib.Path) -> ScimagoDataset:
-    if not csv_path.exists():
-        raise FileNotFoundError(f"SCImago CSV not found: {csv_path}")
-    raw = csv_path.read_bytes()
-    is_valid, detected_year, reason = validate_scimago_csv(raw)
-    if not is_valid:
-        raise ScimagoDownloadError(
-            f"Invalid SCImago CSV '{csv_path}': {reason}"
-        )
-    first_line = raw.splitlines()[0].decode("utf-8", errors="replace")
-    year = detected_year or detect_csv_year(first_line)
-    return ScimagoDataset(year=year, path=csv_path, source="local")
-
-
 def _run_update(args: Sequence[str]) -> int:
     parsed = _build_update_parser().parse_args(args)
     dataset = ensure_scimago_csv(
@@ -211,7 +195,9 @@ def _run_check(args: Sequence[str]) -> int:
     parsed = _build_check_parser().parse_args(args)
 
     if parsed.scimago_csv is not None:
-        dataset = _resolve_local_scimago(parsed.scimago_csv)
+        dataset = resolve_local_scimago_csv(
+            parsed.scimago_csv, year=parsed.year
+        )
     else:
         dataset = ensure_scimago_csv(
             cache_dir=parsed.cache_dir,
@@ -223,18 +209,29 @@ def _run_check(args: Sequence[str]) -> int:
     if dataset.warning:
         print(f"Warning: {dataset.warning}", file=sys.stderr)
 
-    entries = parse_bib_file(parsed.bib_file)
+    parse_result = parse_bib_file(parsed.bib_file)
+    if parse_result.failed_lines:
+        lines_text = ", ".join(str(line) for line in parse_result.failed_lines)
+        count = len(parse_result.failed_lines)
+        noun = "entry" if count == 1 else "entries"
+        print(
+            f"Warning: skipped {count} malformed BibTeX {noun} "
+            f"(line(s): {lines_text}).",
+            file=sys.stderr,
+        )
+
     scimago_df = load_scimago_dataframe(dataset.path)
 
     include_low_quality = not parsed.no_low_quality
     results_df = match_entries(
-        entries=entries,
+        entries=parse_result.entries,
         scimago_df=scimago_df,
         min_quartile=parsed.min_quartile,
         include_low_quality=include_low_quality,
         flag_preprints=parsed.flag_preprints,
     )
 
+    summary = summarize_results(results_df)
     stem = parsed.bib_file.stem
     csv_out = parsed.csv_out or (parsed.output_dir / f"{stem}_report.csv")
     html_out = parsed.html_out or (parsed.output_dir / f"{stem}_report.html")
@@ -247,9 +244,10 @@ def _run_check(args: Sequence[str]) -> int:
         scimago_year=dataset.year,
         min_quartile=parsed.min_quartile,
         flag_preprints=parsed.flag_preprints,
+        summary=summary,
+        failed_lines=parse_result.failed_lines,
     )
 
-    summary = summarize_results(results_df)
     print(
         f"litbug analyzed {summary['total']} entries using SCImago "
         f"{dataset.year or 'local'} ({dataset.source})"
@@ -292,6 +290,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args and args[0] == "import":
             return _run_import(args[1:])
         return _run_check(args)
-    except (FileNotFoundError, ScimagoDownloadError, ValueError) as exc:
+    except (OSError, ScimagoDownloadError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
