@@ -1,0 +1,196 @@
+"""Tests for BibTeX parsing, preprint detection, and Polars matching."""
+
+from __future__ import annotations
+
+import pathlib
+
+import pytest
+
+from litbug.bib import parse_bib_string
+from litbug.matcher import match_entries, normalize_journal_name
+from litbug.scimago import load_scimago_dataframe
+
+SAMPLE_SCIMAGO = (
+    "Rank;Sourceid;Title;Type;Issn;SJR;SJR Best Quartile;H index;"
+    "Total Docs. (2025);Publisher;Country\n"
+    '1;100;Nature;journal;"00280836, 14764687";19,123;Q1;1420;2600;'
+    "Nature Research;United Kingdom\n"
+    "2;101;The Journal of Neuroscience;journal;02706474;2,500;Q1;480;900;"
+    "SfN;USA\n"
+    "3;102;Science & Technology Studies;journal;22434690;0,720;Q2;30;50;"
+    "ESTS;Finland\n"
+    "4;103;Small Field Quarterly;journal;99990001;0,180;Q4;10;20;"
+    "Tiny Press;UK\n"
+    "5;104;Brand New Journal;journal;88880002;-;-;2;12;Fresh Press;USA\n"
+)
+
+SAMPLE_BIB = r"""
+@article{smith2024nature,
+  author = {Alice Smith and Bob Jones},
+  title = {Breakthrough {Results} in {Biology}},
+  journal = {Nature (London)},
+  year = {2024},
+  issn = {0028-0836},
+  eprint = {2401.00001},
+  archivePrefix = {arXiv},
+  doi = {10.1038/s41586-024-00001-1}
+}
+
+@article{doe2023neuro,
+  author = {Jane Doe},
+  title = {Cortical Dynamics},
+  journal = {Journal of Neuroscience},
+  year = {2023}
+}
+
+@article{lee2022sts,
+  author = {Min Lee},
+  title = {Methods in Science},
+  journal = {Science \& Technology Studies},
+  date = {2022-04-15}
+}
+
+@article{low2021q4,
+  author = {Pat Low},
+  title = {A Niche Paper},
+  journal = {Small Field Quarterly},
+  year = {2021}
+}
+
+@article{unranked2025,
+  author = {Sam New},
+  title = {Very Fresh Study},
+  journal = {Brand New Journal},
+  year = {2025}
+}
+
+@article{missing2020,
+  author = {Chris Ghost},
+  title = {Unknown Venue Study},
+  journal = {Nonexistent Obscure Journal},
+  year = {2020}
+}
+
+@misc{arxiv2025pre,
+  author = {Alex Pre},
+  title = {Fast Preprint},
+  year = {2025},
+  eprint = {2501.12345},
+  archivePrefix = {arXiv}
+}
+
+@article{biorxiv2025,
+  author = {Taylor Bio},
+  title = {Early Findings},
+  journal = {bioRxiv},
+  year = {2025},
+  doi = {10.1101/2025.01.01.123456}
+}
+
+@unpublished{draft2026,
+  author = {Jordan Draft},
+  title = {Work in Progress},
+  note = {Manuscript in preparation},
+  year = {2026}
+}
+"""
+
+
+def test_normalize_journal_name() -> None:
+    assert normalize_journal_name("The Journal of Neuroscience") == (
+        "journal of neuroscience"
+    )
+    assert normalize_journal_name("Science & Technology") == (
+        "science and technology"
+    )
+    assert normalize_journal_name("CA: A Cancer Journal") == (
+        "ca a cancer journal"
+    )
+
+
+def test_parse_bib_and_preprint_detection() -> None:
+    entries = parse_bib_string(SAMPLE_BIB)
+    by_key = {entry.cite_key: entry for entry in entries}
+
+    # Published article with retained eprint should NOT be treated as preprint.
+    assert not by_key["smith2024nature"].is_preprint
+    assert by_key["smith2024nature"].issns == ("00280836",)
+
+    assert by_key["lee2022sts"].year == "2022"
+    assert by_key["lee2022sts"].venue == "Science & Technology Studies"
+
+    assert by_key["arxiv2025pre"].is_preprint
+    assert by_key["arxiv2025pre"].preprint_source == "arXiv"
+
+    assert by_key["biorxiv2025"].is_preprint
+    assert by_key["biorxiv2025"].preprint_source == "bioRxiv"
+
+    assert by_key["draft2026"].is_preprint
+    assert by_key["draft2026"].preprint_source == "Unpublished"
+
+
+def test_match_entries_default_gt_q1_and_preprints_excluded(
+    tmp_path: pathlib.Path,
+) -> None:
+    scimago_path = tmp_path / "scimago_2025.csv"
+    scimago_path.write_text(SAMPLE_SCIMAGO, encoding="utf-8")
+    scimago_df = load_scimago_dataframe(scimago_path)
+
+    entries = parse_bib_string(SAMPLE_BIB)
+    results = match_entries(entries, scimago_df)
+    by_key = {row["cite_key"]: row for row in results.iter_rows(named=True)}
+
+    # Q1 matched by ISSN -> low_quality = 0.
+    assert by_key["smith2024nature"]["match_method"] == "issn"
+    assert by_key["smith2024nature"]["sjr_quartile"] == "Q1"
+    assert by_key["smith2024nature"]["low_quality"] == 0
+
+    # Q1 matched by normalized title (leading 'The' stripped): low_quality=0.
+    assert by_key["doe2023neuro"]["match_method"] == "title"
+    assert by_key["doe2023neuro"]["sjr_quartile"] == "Q1"
+    assert by_key["doe2023neuro"]["low_quality"] == 0
+
+    # Q2 -> worse than Q1 -> low_quality = 1.
+    assert by_key["lee2022sts"]["sjr_quartile"] == "Q2"
+    assert by_key["lee2022sts"]["low_quality"] == 1
+
+    # Q4 -> low_quality = 1.
+    assert by_key["low2021q4"]["sjr_quartile"] == "Q4"
+    assert by_key["low2021q4"]["low_quality"] == 1
+
+    # Matched in SCImago without quartile -> Unranked, low_quality = 1.
+    assert by_key["unranked2025"]["status"] == "Unranked"
+    assert by_key["unranked2025"]["low_quality"] == 1
+
+    # Not found -> low_quality = 1.
+    assert by_key["missing2020"]["status"] == "Not Found"
+    assert by_key["missing2020"]["low_quality"] == 1
+
+    # Preprints excluded from low_quality by default -> low_quality = 0.
+    for key in ("arxiv2025pre", "biorxiv2025", "draft2026"):
+        assert by_key[key]["status"] == "Preprint"
+        assert by_key[key]["is_preprint"] == 1
+        assert by_key[key]["low_quality"] == 0
+
+
+def test_match_entries_options(tmp_path: pathlib.Path) -> None:
+    scimago_path = tmp_path / "scimago_2025.csv"
+    scimago_path.write_text(SAMPLE_SCIMAGO, encoding="utf-8")
+    scimago_df = load_scimago_dataframe(scimago_path)
+    entries = parse_bib_string(SAMPLE_BIB)
+
+    # Allow Q2 and flag preprints as low quality.
+    results = match_entries(
+        entries, scimago_df, min_quartile="Q2", flag_preprints=True
+    )
+    by_key = {row["cite_key"]: row for row in results.iter_rows(named=True)}
+    assert by_key["lee2022sts"]["low_quality"] == 0
+    assert by_key["low2021q4"]["low_quality"] == 1
+    assert by_key["arxiv2025pre"]["low_quality"] == 1
+
+    # Omit low_quality column completely.
+    no_flag = match_entries(entries, scimago_df, include_low_quality=False)
+    assert "low_quality" not in no_flag.columns
+
+    with pytest.raises(ValueError):
+        match_entries(entries, scimago_df, min_quartile="Q5")
