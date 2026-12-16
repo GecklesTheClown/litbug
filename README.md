@@ -60,11 +60,12 @@ Polars matching pipeline against both **OpenAlex** and **JUFO**:
    resolved ISSNs directly into JUFO so both citation metrics and expert-panel
    ratings are attached.
 
-Field-normalized **Q1–Q4 quartiles** are computed in Polars across active
-OpenAlex journals/conferences/book series (`>= 20` works, positive 2-year mean
-citedness) grouped by primary academic field. Any venue explicitly rated **JUFO
-Level 0** is always flagged `low_quality=1` even if its raw citation average is
-high.
+Field-normalized **Q1–Q4 quartiles** are computed in Polars across OpenAlex's
+252 ASJC-derived subfields (mirroring SCImago's *Best Quartile* methodology):
+active journals/conferences/book series (`>= 20` works, positive 2-year mean
+citedness) are ranked within each of their primary subfields, and each venue
+receives its best subfield quartile. Any venue explicitly rated **JUFO Level 0**
+is always flagged `low_quality=1` even if its raw citation average is high.
 
 ## Installation
 

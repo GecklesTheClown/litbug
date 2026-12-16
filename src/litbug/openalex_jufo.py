@@ -37,6 +37,7 @@ JABREF_ABBRV_URL = (
 )
 
 OPENALEX_CACHE_FILE = "openalex_sources.parquet"
+OPENALEX_SCHEMA_VERSION = "4"
 JUFO_CACHE_FILE = "jufo_channels.parquet"
 ABBREVIATIONS_CACHE_FILE = "journal_abbreviations.parquet"
 SOURCES_META_FILE = "sources_metadata.json"
@@ -182,6 +183,11 @@ def _project_openalex_part(raw_parquet: bytes) -> pl.DataFrame:
     raw_df = pl.read_parquet(
         io.BytesIO(raw_parquet), columns=_OPENALEX_PARQUET_COLUMNS
     )
+    sorted_topics = pl.col("topics").list.eval(
+        pl.element().sort_by(
+            pl.element().struct.field("count"), descending=True
+        )
+    )
     return raw_df.select(
         [
             pl.col("id").cast(pl.String).alias("openalex_id"),
@@ -229,36 +235,54 @@ def _project_openalex_part(raw_parquet: bytes) -> pl.DataFrame:
             .struct.field("h_index")
             .cast(pl.Int64)
             .alias("h_index"),
-            pl.col("topics")
-            .list.first()
-            .struct.field("field")
+            sorted_topics.list.first()
+            .struct.field("subfield")
             .struct.field("display_name")
             .cast(pl.String)
             .alias("oa_field"),
+            sorted_topics.list.eval(
+                pl.element()
+                .struct.field("subfield")
+                .struct.field("display_name")
+                .cast(pl.String)
+            )
+            .list.drop_nulls()
+            .list.unique(maintain_order=True)
+            .list.slice(0, 3)
+            .alias("oa_subfields"),
         ]
     )
 
 
 def compute_openalex_quartiles(sources_df: pl.DataFrame) -> pl.DataFrame:
-    """Computes field-normalized Q1–Q4 quartiles from OpenAlex 2-year impact.
+    """Computes best Q1–Q4 quartile across OpenAlex's 252 ASJC subfields.
 
-    Active journals, book series, and conferences with a primary field, at least
-    20 works, and positive ``two_yr_impact`` are ranked within each ``oa_field``
-    (highest ``two_yr_impact`` in Q1, ties broken by ``h_index``).
+    Mirrors SCImago's ``SJR Best Quartile`` methodology: each active journal,
+    book series, or conference (``works_count >= 20`` and positive
+    ``two_yr_impact``) is evaluated across its top 3 subfields by article
+    count. Subfield Q1/Q2/Q3 thresholds are anchored to CWTS ``is_core``
+    venues (matching Scopus's ~25k–30k core journal universe) so low-visibility
+    bulletins do not inflate quartiles, falling back to all eligible venues for
+    tiny subfields with fewer than 4 core journals.
 
     Args:
         sources_df: Projected OpenAlex sources DataFrame.
 
     Returns:
-        DataFrame with normalized ``oa_issns`` list and ``oa_quartile`` column.
+        DataFrame with normalized ``oa_issns`` list and best ``oa_quartile``.
     """
+    drop_cols = [
+        c
+        for c in ("oa_issn_l", "oa_issns_raw", "oa_subfields")
+        if c in sources_df.columns
+    ]
     if sources_df.height == 0:
         return sources_df.with_columns(
             [
                 pl.lit([], dtype=pl.List(pl.String)).alias("oa_issns"),
                 pl.lit(None, dtype=pl.String).alias("oa_quartile"),
             ]
-        ).drop(["oa_issn_l", "oa_issns_raw"])
+        ).drop(drop_cols)
 
     norm_issns: list[list[str]] = []
     issn_l_col = sources_df.get_column("oa_issn_l").to_list()
@@ -272,49 +296,138 @@ def compute_openalex_quartiles(sources_df: pl.DataFrame) -> pl.DataFrame:
                 seen.append(cleaned)
         norm_issns.append(seen)
 
-    eligible_mask = (
-        pl.col("oa_type").is_in(list(_RANKED_SOURCE_TYPES))
-        & pl.col("oa_field").is_not_null()
-        & (pl.col("works_count") >= _MIN_WORKS_FOR_QUARTILE)
-        & pl.col("two_yr_impact").is_not_null()
-        & (pl.col("two_yr_impact") > 0.0)
+    df = sources_df.with_row_index("_src_idx").with_columns(
+        pl.Series("oa_issns", norm_issns, dtype=pl.List(pl.String))
     )
 
-    df = sources_df.with_columns(
+    if "oa_subfields" not in df.columns:
+        df = df.with_columns(
+            pl.when(pl.col("oa_field").is_not_null())
+            .then(pl.concat_list([pl.col("oa_field")]))
+            .otherwise(pl.lit([], dtype=pl.List(pl.String)))
+            .alias("oa_subfields")
+        )
+
+    eligible_pairs = (
+        df.filter(
+            pl.col("oa_type").is_in(list(_RANKED_SOURCE_TYPES))
+            & (pl.col("works_count") >= _MIN_WORKS_FOR_QUARTILE)
+            & pl.col("two_yr_impact").is_not_null()
+            & (pl.col("two_yr_impact") > 0.0)
+        )
+        .select(["_src_idx", "two_yr_impact", "is_core", "oa_subfields"])
+        .explode("oa_subfields")
+        .filter(
+            pl.col("oa_subfields").is_not_null()
+            & (pl.col("oa_subfields") != "")
+        )
+        .with_row_index("_pair_order")
+    )
+
+    if eligible_pairs.height == 0:
+        return df.with_columns(
+            pl.lit(None, dtype=pl.String).alias("oa_quartile")
+        ).drop(["_src_idx", *drop_cols])
+
+    core_cuts = (
+        eligible_pairs.filter(pl.col("is_core"))
+        .group_by("oa_subfields")
+        .agg(
+            [
+                pl.len().alias("_core_n"),
+                pl.col("two_yr_impact")
+                .quantile(0.75, interpolation="linear")
+                .alias("_c_q1"),
+                pl.col("two_yr_impact")
+                .quantile(0.50, interpolation="linear")
+                .alias("_c_q2"),
+                pl.col("two_yr_impact")
+                .quantile(0.25, interpolation="linear")
+                .alias("_c_q3"),
+            ]
+        )
+    )
+    all_cuts = eligible_pairs.group_by("oa_subfields").agg(
         [
-            pl.Series("oa_issns", norm_issns, dtype=pl.List(pl.String)),
-            eligible_mask.alias("_eligible"),
+            pl.col("two_yr_impact")
+            .quantile(0.75, interpolation="linear")
+            .alias("_a_q1"),
+            pl.col("two_yr_impact")
+            .quantile(0.50, interpolation="linear")
+            .alias("_a_q2"),
+            pl.col("two_yr_impact")
+            .quantile(0.25, interpolation="linear")
+            .alias("_a_q3"),
+        ]
+    )
+    cutoffs = all_cuts.join(core_cuts, on="oa_subfields", how="left").select(
+        [
+            "oa_subfields",
+            pl.when(pl.col("_core_n").fill_null(0) >= 4)
+            .then(pl.col("_c_q1"))
+            .otherwise(pl.col("_a_q1"))
+            .alias("_q1_cut"),
+            pl.when(pl.col("_core_n").fill_null(0) >= 4)
+            .then(pl.col("_c_q2"))
+            .otherwise(pl.col("_a_q2"))
+            .alias("_q2_cut"),
+            pl.when(pl.col("_core_n").fill_null(0) >= 4)
+            .then(pl.col("_c_q3"))
+            .otherwise(pl.col("_a_q3"))
+            .alias("_q3_cut"),
         ]
     )
 
-    # Rank eligible sources descending by 2-year impact within each field.
-    eligible_score = (
-        pl.when(pl.col("_eligible"))
-        .then(pl.col("two_yr_impact"))
-        .otherwise(None)
-    )
-    field_rank = eligible_score.rank(method="average", descending=True).over(
-        "oa_field"
-    )
-    field_count = pl.col("_eligible").cast(pl.Int64).sum().over("oa_field")
-    pct = field_rank / field_count
-
-    quartile_expr = (
-        pl.when(~pl.col("_eligible") | (field_count == 0))
-        .then(pl.lit(None, dtype=pl.String))
-        .when(pct <= 0.25)
-        .then(pl.lit("Q1"))
-        .when(pct <= 0.50)
-        .then(pl.lit("Q2"))
-        .when(pct <= 0.75)
-        .then(pl.lit("Q3"))
-        .otherwise(pl.lit("Q4"))
-        .alias("oa_quartile")
+    scored = eligible_pairs.join(cutoffs, on="oa_subfields", how="left")
+    q_rank_expr = (
+        pl.when(pl.col("two_yr_impact") >= pl.col("_q1_cut"))
+        .then(pl.lit(1, dtype=pl.Int8))
+        .when(pl.col("two_yr_impact") >= pl.col("_q2_cut"))
+        .then(pl.lit(2, dtype=pl.Int8))
+        .when(pl.col("two_yr_impact") >= pl.col("_q3_cut"))
+        .then(pl.lit(3, dtype=pl.Int8))
+        .otherwise(pl.lit(4, dtype=pl.Int8))
     )
 
-    return df.with_columns(quartile_expr).drop(
-        ["_eligible", "oa_issn_l", "oa_issns_raw"]
+    best_per_source = (
+        scored.with_columns(q_rank_expr.alias("_q_num"))
+        .sort(by=["_src_idx", "_q_num", "_pair_order"])
+        .unique(subset=["_src_idx"], keep="first")
+        .with_columns(
+            pl.col("_q_num")
+            .replace_strict(
+                {1: "Q1", 2: "Q2", 3: "Q3", 4: "Q4"},
+                return_dtype=pl.String,
+            )
+            .alias("oa_quartile")
+        )
+        .select(
+            [
+                "_src_idx",
+                "oa_quartile",
+                pl.col("oa_subfields").alias("_best_subfield"),
+            ]
+        )
     )
+
+    merged = df.join(best_per_source, on="_src_idx", how="left").with_columns(
+        pl.coalesce([pl.col("_best_subfield"), pl.col("oa_field")]).alias(
+            "oa_field"
+        )
+    )
+
+    final_drops = [
+        c
+        for c in (
+            "_src_idx",
+            "_best_subfield",
+            "oa_issn_l",
+            "oa_issns_raw",
+            "oa_subfields",
+        )
+        if c in merged.columns
+    ]
+    return merged.drop(final_drops)
 
 
 def ensure_openalex_parquet(
@@ -367,7 +480,13 @@ def ensure_openalex_parquet(
     checked_today = (
         meta.get("openalex_last_checked") == resolved_today.isoformat()
     )
-    if cache_path.exists() and not force_update and checked_today:
+    schema_current = meta.get("openalex_schema") == OPENALEX_SCHEMA_VERSION
+    if (
+        cache_path.exists()
+        and not force_update
+        and checked_today
+        and schema_current
+    ):
         return CachedSource(
             path=cache_path, version=cached_date, source="cache"
         )
@@ -396,7 +515,12 @@ def ensure_openalex_parquet(
             f"Could not fetch OpenAlex manifest: {e}"
         ) from e
 
-    if cache_path.exists() and not force_update and remote_date == cached_date:
+    if (
+        cache_path.exists()
+        and not force_update
+        and schema_current
+        and remote_date == cached_date
+    ):
         _save_meta(
             resolved_cache,
             {"openalex_last_checked": resolved_today.isoformat()},
@@ -443,6 +567,7 @@ def ensure_openalex_parquet(
             resolved_cache,
             {
                 "openalex_date": remote_date,
+                "openalex_schema": OPENALEX_SCHEMA_VERSION,
                 "openalex_last_checked": resolved_today.isoformat(),
             },
         )
