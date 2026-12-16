@@ -28,6 +28,48 @@ not going to change your life, but it certainly saved me a bit of time :)
 - **CSV & HTML reports**: Outputs a clean CSV via Polars and a self-contained
   filterable/sortable HTML report.
 
+## Installation
+
+LitterBug uses [`uv`](https://docs.astral.sh/uv/) for Python environment and
+package management. If you don't have `uv` installed yet:
+
+```bash
+# macOS / Linux
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# Windows (PowerShell)
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+```
+
+### Install as a CLI tool (recommended)
+
+Install `litbug` globally with `uv tool` so you can run it from any directory:
+
+```bash
+uv tool install git+https://github.com/GecklesTheClown/litbug.git
+```
+
+To upgrade later:
+
+```bash
+uv tool upgrade litbug
+```
+
+### Run without installing
+
+```bash
+uvx --from git+https://github.com/GecklesTheClown/litbug.git litbug refs.bib
+```
+
+### Install from source (development)
+
+```bash
+git clone https://github.com/GecklesTheClown/litbug.git
+cd litbug
+uv sync
+uv run litbug --help
+```
+
 ## Usage
 
 ```bash
