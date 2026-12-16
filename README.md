@@ -64,3 +64,10 @@ uv run ruff format .
 uv run ruff check .
 uv run pytest
 ```
+
+## Disclaimer
+
+This tool was built in collaboration with Google Gemini (Gemini 4 Neon) using
+Google Antigravity. Journal rankings come from SCImago Journal & Country Rank
+(SJR); please double-check any flagged or unmatched entries before using results
+in formal publications or supplementary materials.
