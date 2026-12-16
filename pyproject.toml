@@ -1,7 +1,7 @@
 [project]
 name = "litbug"
 version = "0.1.0"
-description = "A simple Polars-powered CLI tool that checks BibTeX (.bib) references against SCImago Journal Rankings and outputs HTML and CSV reports."
+description = "A simple Polars-powered CLI tool that checks BibTeX (.bib) references against OpenAlex + JUFO (or optional SCImago) journal rankings and outputs HTML and CSV reports."
 authors = [
     { name = "GecklesTheClown", email = "nicholas.gecks@proton.me" }
 ]

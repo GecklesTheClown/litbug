@@ -16,7 +16,7 @@ def write_csv_report(df: pl.DataFrame, output_path: pathlib.Path) -> None:
     """Writes the matched journal ranking DataFrame to a CSV file.
 
     Args:
-        df: Matched results DataFrame from ``match_entries``.
+        df: Matched results DataFrame.
         output_path: Destination ``.csv`` file path.
     """
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -26,8 +26,10 @@ def write_csv_report(df: pl.DataFrame, output_path: pathlib.Path) -> None:
 def summarize_results(df: pl.DataFrame) -> dict[str, int]:
     """Computes summary counts in a single Polars pass.
 
+    Supports both OpenAlex + JUFO and SCImago DataFrames.
+
     Args:
-        df: Matched results DataFrame from ``match_entries``.
+        df: Matched results DataFrame.
 
     Returns:
         Dictionary of summary counts.
@@ -43,19 +45,25 @@ def summarize_results(df: pl.DataFrame) -> dict[str, int]:
             "unranked": 0,
             "not_found": 0,
             "low_quality": 0,
+            "jufo_top": 0,
+            "jufo_flagged": 0,
         }
 
+    q_col = "oa_quartile" if "oa_quartile" in df.columns else "sjr_quartile"
     exprs = [
-        (pl.col("sjr_quartile") == "Q1").sum().alias("Q1"),
-        (pl.col("sjr_quartile") == "Q2").sum().alias("Q2"),
-        (pl.col("sjr_quartile") == "Q3").sum().alias("Q3"),
-        (pl.col("sjr_quartile") == "Q4").sum().alias("Q4"),
+        (pl.col(q_col) == "Q1").sum().alias("Q1"),
+        (pl.col(q_col) == "Q2").sum().alias("Q2"),
+        (pl.col(q_col) == "Q3").sum().alias("Q3"),
+        (pl.col(q_col) == "Q4").sum().alias("Q4"),
         (pl.col("is_preprint") == 1).sum().alias("preprints"),
         (pl.col("status") == "Unranked").sum().alias("unranked"),
         (pl.col("status") == "Not Found").sum().alias("not_found"),
     ]
     if "low_quality" in df.columns:
         exprs.append((pl.col("low_quality") == 1).sum().alias("low_quality"))
+    if "jufo_level" in df.columns:
+        exprs.append((pl.col("jufo_level") >= 2).sum().alias("jufo_top"))
+        exprs.append((pl.col("jufo_level") == 0).sum().alias("jufo_flagged"))
 
     row = df.select(exprs).row(0, named=True)
     return {
@@ -68,6 +76,8 @@ def summarize_results(df: pl.DataFrame) -> dict[str, int]:
         "unranked": int(row["unranked"] or 0),
         "not_found": int(row["not_found"] or 0),
         "low_quality": int(row.get("low_quality") or 0),
+        "jufo_top": int(row.get("jufo_top") or 0),
+        "jufo_flagged": int(row.get("jufo_flagged") or 0),
     }
 
 
@@ -92,6 +102,18 @@ def _quartile_badge(quartile: str | None) -> str:
     return '<span class="badge badge-muted">&mdash;</span>'
 
 
+def _jufo_badge(level: int | None) -> str:
+    if level == 3:
+        return '<span class="badge badge-q1">Level 3 (Top)</span>'
+    if level == 2:
+        return '<span class="badge badge-q2">Level 2 (Leading)</span>'
+    if level == 1:
+        return '<span class="badge badge-warn">Level 1 (Basic)</span>'
+    if level == 0:
+        return '<span class="badge badge-q4">Level 0 (Flagged)</span>'
+    return '<span class="badge badge-muted">&mdash;</span>'
+
+
 def _status_badge(status: str, preprint_source: str | None) -> str:
     if status == "Preprint":
         label = (
@@ -100,6 +122,8 @@ def _status_badge(status: str, preprint_source: str | None) -> str:
             else "Preprint"
         )
         return f'<span class="badge badge-preprint">{label}</span>'
+    if status == "Flagged (JUFO L0)":
+        return '<span class="badge badge-q4">Flagged (JUFO L0)</span>'
     if status == "Ranked":
         return '<span class="badge badge-ranked">Ranked</span>'
     if status == "Unranked":
@@ -113,40 +137,55 @@ def _low_quality_badge(flag: int) -> str:
     return '<span class="badge badge-ok">0 (OK)</span>'
 
 
-def _format_sjr(sjr: float | None) -> str:
-    if sjr is None:
+def _format_float(value: float | None) -> str:
+    if value is None:
         return "&mdash;"
-    return f"{sjr:.3f}"
+    return f"{value:.3f}"
 
 
 def render_html_report(
     df: pl.DataFrame,
     bib_name: str,
-    scimago_year: int | None,
-    min_quartile: str,
-    flag_preprints: bool,
+    scimago_year: int | None = None,
+    min_quartile: str = "Q1",
+    flag_preprints: bool = False,
     summary: dict[str, int] | None = None,
     failed_lines: tuple[int, ...] = (),
+    dataset_label: str | None = None,
+    min_jufo_level: int | None = None,
 ) -> str:
     """Renders a self-contained HTML report string for matched BibTeX entries.
 
+    Automatically formats columns for either OpenAlex + JUFO or SCImago inputs.
+
     Args:
-        df: Matched results DataFrame from ``match_entries``.
+        df: Matched results DataFrame.
         bib_name: Name of the input ``.bib`` file.
-        scimago_year: Year of the SCImago dataset used, if known.
+        scimago_year: Optional SCImago ranking year (when using SCImago mode).
         min_quartile: Configured acceptable quartile threshold (e.g. ``Q1``).
         flag_preprints: Whether preprints were flagged as low quality.
         summary: Optional precomputed summary dict from ``summarize_results``.
         failed_lines: Optional 1-based starting lines of malformed BibTeX blocks
             skipped during parsing.
+        dataset_label: Human-readable source description shown in the header.
+        min_jufo_level: Optional minimum JUFO level configured by the user.
 
     Returns:
         Complete HTML5 document string.
     """
+    is_openalex = "oa_quartile" in df.columns
     counts = summary if summary is not None else summarize_results(df)
     has_low_quality = "low_quality" in df.columns
     generated_at = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-    year_label = str(scimago_year) if scimago_year else "Unknown"
+
+    if dataset_label:
+        source_label = dataset_label
+    elif is_openalex:
+        source_label = "OpenAlex + JUFO"
+    else:
+        year_str = str(scimago_year) if scimago_year else "Unknown"
+        source_label = f"SCImago {year_str}"
+
     preprint_rule = (
         "preprints flagged" if flag_preprints else "preprints excluded"
     )
@@ -162,13 +201,22 @@ def render_html_report(
         ("Q2", str(counts["Q2"]), "card-q2"),
         ("Q3", str(counts["Q3"]), "card-q3"),
         ("Q4", str(counts["Q4"]), "card-q4"),
-        ("Preprints", str(counts["preprints"]), "card-preprint"),
-        (
-            "Unranked / Missing",
-            str(counts["unranked"] + counts["not_found"]),
-            "card-muted",
-        ),
     ]
+    if is_openalex:
+        cards.append(("JUFO L2/L3", str(counts["jufo_top"]), "card-q1"))
+        cards.append(
+            ("JUFO L0 Flagged", str(counts["jufo_flagged"]), "card-q4")
+        )
+    cards.extend(
+        [
+            ("Preprints", str(counts["preprints"]), "card-preprint"),
+            (
+                "Unranked / Missing",
+                str(counts["unranked"] + counts["not_found"]),
+                "card-muted",
+            ),
+        ]
+    )
     if has_low_quality:
         cards.append(
             (
@@ -200,10 +248,11 @@ def render_html_report(
 
     rows_html: list[str] = []
     for row in df.iter_rows(named=True):
-        quartile = row["sjr_quartile"] or ""
+        quartile = (
+            row["oa_quartile"] if is_openalex else row["sjr_quartile"]
+        ) or ""
         status = row["status"] or ""
         low_q = row.get("low_quality")
-        sjr_val = row["sjr"]
         h_index = row["h_index"]
         doi = row["doi"] or ""
         title_text = _esc(row["title"] or "(Untitled)")
@@ -217,39 +266,80 @@ def render_html_report(
             title_cell = title_text
 
         venue_display = _esc(row["venue"] or "—")
-        scimago_title = _esc(row["scimago_title"] or "—")
-        match_method = _esc(row["match_method"] or "none")
         low_cell = (
             f"<td>{_low_quality_badge(int(low_q))}</td>"
             if has_low_quality
             else ""
         )
-
-        sjr_sort = sjr_val if sjr_val is not None else -1
         h_sort = h_index if h_index is not None else -1
         h_display = str(h_index) if h_index is not None else "&mdash;"
         data_low = str(low_q) if has_low_quality else "0"
         data_preprint = str(row["is_preprint"])
-        rows_html.append(
-            f'<tr data-quartile="{_esc(quartile)}" '
-            f'data-status="{_esc(status)}" '
-            f'data-preprint="{data_preprint}" '
-            f'data-low="{data_low}">'
-            f'<td class="mono">{_esc(row["cite_key"])}</td>'
-            f"<td>{_esc(row['year'])}</td>"
-            f'<td class="title-col">{title_cell}'
-            f'<div class="sub">{_esc(row["authors"])}</div></td>'
-            f"<td>{venue_display}"
-            f'<div class="sub">Matched: {scimago_title} '
-            f"({match_method})</div></td>"
-            f"<td>{_status_badge(status, row['preprint_source'])}</td>"
-            f"<td>{_quartile_badge(quartile or None)}</td>"
-            f"{low_cell}"
-            f'<td class="num" data-sort="{sjr_sort}">'
-            f"{_format_sjr(sjr_val)}</td>"
-            f'<td class="num" data-sort="{h_sort}">{h_display}</td>'
-            "</tr>"
-        )
+
+        if is_openalex:
+            oa_title = _esc(row["oa_title"] or "—")
+            oa_field = _esc(row["oa_field"] or "")
+            field_note = f" &middot; {oa_field}" if oa_field else ""
+            oa_method = _esc(row["oa_match_method"] or "none")
+            jufo_method = _esc(row["jufo_match_method"] or "none")
+            jufo_level = row["jufo_level"]
+            impact_val = row["two_yr_impact"]
+            impact_sort = impact_val if impact_val is not None else -1
+            core_badge = (
+                '<span class="badge badge-ok">Core</span>'
+                if row["is_core"] == 1
+                else '<span class="badge badge-muted">&mdash;</span>'
+            )
+            data_jufo = str(jufo_level) if jufo_level is not None else ""
+            rows_html.append(
+                f'<tr data-quartile="{_esc(quartile)}" '
+                f'data-status="{_esc(status)}" '
+                f'data-preprint="{data_preprint}" '
+                f'data-jufo="{data_jufo}" '
+                f'data-low="{data_low}">'
+                f'<td class="mono">{_esc(row["cite_key"])}</td>'
+                f"<td>{_esc(row['year'])}</td>"
+                f'<td class="title-col">{title_cell}'
+                f'<div class="sub">{_esc(row["authors"])}</div></td>'
+                f"<td>{venue_display}"
+                f'<div class="sub">OpenAlex: {oa_title} ({oa_method})'
+                f"{field_note} &middot; JUFO: {jufo_method}</div></td>"
+                f"<td>{_status_badge(status, row['preprint_source'])}</td>"
+                f"<td>{_quartile_badge(quartile or None)}</td>"
+                f"<td>{_jufo_badge(jufo_level)}</td>"
+                f"{low_cell}"
+                f'<td class="num" data-sort="{impact_sort}">'
+                f"{_format_float(impact_val)}</td>"
+                f'<td class="num" data-sort="{h_sort}">{h_display}</td>'
+                f"<td>{core_badge}</td>"
+                "</tr>"
+            )
+        else:
+            scimago_title = _esc(row["scimago_title"] or "—")
+            match_method = _esc(row["match_method"] or "none")
+            sjr_val = row["sjr"]
+            sjr_sort = sjr_val if sjr_val is not None else -1
+            rows_html.append(
+                f'<tr data-quartile="{_esc(quartile)}" '
+                f'data-status="{_esc(status)}" '
+                f'data-preprint="{data_preprint}" '
+                f'data-jufo="" '
+                f'data-low="{data_low}">'
+                f'<td class="mono">{_esc(row["cite_key"])}</td>'
+                f"<td>{_esc(row['year'])}</td>"
+                f'<td class="title-col">{title_cell}'
+                f'<div class="sub">{_esc(row["authors"])}</div></td>'
+                f"<td>{venue_display}"
+                f'<div class="sub">Matched: {scimago_title} '
+                f"({match_method})</div></td>"
+                f"<td>{_status_badge(status, row['preprint_source'])}</td>"
+                f"<td>{_quartile_badge(quartile or None)}</td>"
+                f"{low_cell}"
+                f'<td class="num" data-sort="{sjr_sort}">'
+                f"{_format_float(sjr_val)}</td>"
+                f'<td class="num" data-sort="{h_sort}">{h_display}</td>'
+                "</tr>"
+            )
 
     low_header = "<th>Low Quality</th>" if has_low_quality else ""
     low_filter_btn = (
@@ -258,11 +348,34 @@ def render_html_report(
         if has_low_quality
         else ""
     )
-    subtitle_rule = (
-        f"Low-quality rule: worse than {min_quartile.upper()} ({preprint_rule})"
-        if has_low_quality
-        else "Low-quality flag disabled"
+    jufo_filter_btns = (
+        '<button type="button" class="pill" data-filter="jufo0">'
+        "JUFO L0</button>"
+        '<button type="button" class="pill" data-filter="jufo_top">'
+        "JUFO L2/L3</button>"
+        if is_openalex
+        else ""
     )
+    jufo_header = "<th>JUFO Level</th>" if is_openalex else ""
+    metric_header = (
+        '<th class="num">2yr Impact</th>'
+        if is_openalex
+        else '<th class="num">SJR</th>'
+    )
+    core_header = "<th>CWTS Core</th>" if is_openalex else ""
+
+    if has_low_quality:
+        extra_jufo = (
+            f" or JUFO < L{min_jufo_level}"
+            if is_openalex and min_jufo_level is not None
+            else (" or JUFO L0" if is_openalex else "")
+        )
+        subtitle_rule = (
+            f"Low-quality rule: worse than {min_quartile.upper()}"
+            f"{extra_jufo} ({preprint_rule})"
+        )
+    else:
+        subtitle_rule = "Low-quality flag disabled"
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -298,7 +411,7 @@ def render_html_report(
       line-height: 1.45;
       padding: 24px;
     }}
-    .container {{ max-width: 1320px; margin: 0 auto; }}
+    .container {{ max-width: 1380px; margin: 0 auto; }}
     header {{ margin-bottom: 20px; }}
     h1 {{ margin: 0 0 6px; font-size: 1.6rem; }}
     .meta {{ color: var(--muted); font-size: 0.9rem; }}
@@ -313,7 +426,7 @@ def render_html_report(
     }}
     .cards {{
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
       gap: 12px;
       margin: 20px 0;
     }}
@@ -389,7 +502,7 @@ def render_html_report(
     tbody tr:hover {{ background: #f8fafc; }}
     .mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }}
     .num {{ text-align: right; font-variant-numeric: tabular-nums; }}
-    .title-col {{ max-width: 380px; }}
+    .title-col {{ max-width: 360px; }}
     .title-col a {{ color: inherit; text-decoration: none; font-weight: 500; }}
     .title-col a:hover {{ text-decoration: underline; }}
     .sub {{ font-size: 0.78rem; color: var(--muted); margin-top: 3px; }}
@@ -422,7 +535,7 @@ def render_html_report(
       <h1>litbug Journal Ranking Report</h1>
       <div class="meta">
         BibTeX: <strong>{_esc(bib_name)}</strong> &middot;
-        SCImago Year: <strong>{_esc(year_label)}</strong> &middot;
+        Source: <strong>{_esc(source_label)}</strong> &middot;
         {_esc(subtitle_rule)} &middot;
         Generated: {_esc(generated_at)}
       </div>
@@ -439,6 +552,7 @@ def render_html_report(
       <div class="pills" id="filters">
         <button type="button" class="pill active" data-filter="all">All</button>
         {low_filter_btn}
+        {jufo_filter_btns}
         <button type="button" class="pill" data-filter="preprint">
           Preprints
         </button>
@@ -462,9 +576,11 @@ def render_html_report(
             <th>Venue</th>
             <th>Status</th>
             <th>Quartile</th>
+            {jufo_header}
             {low_header}
-            <th class="num">SJR</th>
+            {metric_header}
             <th class="num">H-Index</th>
+            {core_header}
           </tr>
         </thead>
         <tbody>
@@ -492,6 +608,11 @@ def render_html_report(
           let matchesFilter = true;
           if (activeFilter === "low") {{
             matchesFilter = row.dataset.low === "1";
+          }} else if (activeFilter === "jufo0") {{
+            matchesFilter = row.dataset.jufo === "0";
+          }} else if (activeFilter === "jufo_top") {{
+            matchesFilter =
+              row.dataset.jufo === "2" || row.dataset.jufo === "3";
           }} else if (activeFilter === "preprint") {{
             matchesFilter = row.dataset.preprint === "1";
           }} else if (activeFilter === "missing") {{
@@ -554,23 +675,27 @@ def write_html_report(
     df: pl.DataFrame,
     output_path: pathlib.Path,
     bib_name: str,
-    scimago_year: int | None,
-    min_quartile: str,
-    flag_preprints: bool,
+    scimago_year: int | None = None,
+    min_quartile: str = "Q1",
+    flag_preprints: bool = False,
     summary: dict[str, int] | None = None,
     failed_lines: tuple[int, ...] = (),
+    dataset_label: str | None = None,
+    min_jufo_level: int | None = None,
 ) -> None:
     """Writes a self-contained HTML journal ranking report to disk.
 
     Args:
-        df: Matched results DataFrame from ``match_entries``.
+        df: Matched results DataFrame.
         output_path: Destination ``.html`` file path.
         bib_name: Name of the input ``.bib`` file.
-        scimago_year: SCImago ranking year used, if known.
+        scimago_year: Optional SCImago ranking year.
         min_quartile: Acceptable quartile threshold.
         flag_preprints: Whether preprints were flagged as low quality.
         summary: Optional precomputed summary dict from ``summarize_results``.
         failed_lines: Optional 1-based starting lines of skipped BibTeX blocks.
+        dataset_label: Optional source label displayed in the HTML header.
+        min_jufo_level: Optional minimum JUFO level configured by the user.
     """
     output_path.parent.mkdir(parents=True, exist_ok=True)
     document = render_html_report(
@@ -581,5 +706,7 @@ def write_html_report(
         flag_preprints=flag_preprints,
         summary=summary,
         failed_lines=failed_lines,
+        dataset_label=dataset_label,
+        min_jufo_level=min_jufo_level,
     )
     output_path.write_text(document, encoding="utf-8")

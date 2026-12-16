@@ -11,22 +11,56 @@ not going to change your life, but it certainly saved me a bit of time :)
 
 ## Features
 
-- **Polars-powered matching**: Reads SCImago's `;`-delimited, `,`-decimal CSV
-  with Polars and matches BibTeX entries by normalized ISSN first, then
-  normalized journal title.
-- **Automatic SCImago year check & caching**: Caches SCImago CSVs locally
-  (`~/.cache/litbug`) and checks whether a newer ranking year is available.
-  Also supports importing or passing a browser-downloaded CSV directly if
-  SCImago presents a Cloudflare challenge.
+- **Zero-setup OpenAlex + JUFO rankings (default)**: Automatically downloads and
+  caches two open, no-API-key datasets locally in `~/.cache/litbug` as compact
+  Parquet files:
+  - **OpenAlex** (public S3 Parquet snapshot, updated quarterly): 2-year mean
+    citedness (Impact Factor proxy), `h_index`, CWTS `is_core` flag, DOAJ
+    status, and field-normalized **Q1–Q4 quartiles** computed in Polars.
+  - **JUFO Publication Forum** (updated nightly): expert-panel peer-reviewed
+    ratings (`Level 3` Top, `Level 2` Leading, `Level 1` Basic, and `Level 0`
+    explicitly flagged non-scientific/questionable) plus Norwegian
+    Kanalregisteret levels.
+- **Polars-powered matching**: Matches BibTeX entries by normalized ISSN,
+  normalized title, parenthesis-stripped title, and journal abbreviations /
+  alternate titles, bridging OpenAlex ISSNs into JUFO automatically.
 - **Configurable binary `low_quality` flag**: Defaults to flagging anything
-  worse than `Q1` (`Q2`, `Q3`, `Q4`, unranked, or not found) as `low_quality=1`.
-  Configurable via `--min-quartile` or disabled with `--no-low-quality`.
+  worse than `Q1` (`Q2`–`Q4`, unranked, not found) **or** explicitly rated
+  `JUFO Level 0` as `low_quality=1`. Configurable via `--min-quartile`,
+  `--min-jufo-level`, or disabled with `--no-low-quality`.
 - **Preprint & unpublished handling**: Detects preprints (`arXiv`, `bioRxiv`,
-  `medRxiv`, `ChemRxiv`, `SSRN`, `OSF`, `Research Square`, `@unpublished`, etc.)
-  with dedicated `Preprint` badges/columns, excluded from `low_quality` by
-  default (opt-in with `--flag-preprints`).
+  `medRxiv`, `ChemRxiv`, `SSRN`, `OSF`, `Research Square`, `HAL`,
+  `@unpublished`, and OpenAlex preprint repositories) with dedicated badges,
+  excluded from `low_quality` by default (opt-in with `--flag-preprints`).
+- **Optional SCImago (SJR) mode**: Pass a local SCImago CSV via
+  `--scimago-csv <file>` (or cache it with `litbug import <file>`) whenever you
+  want official Scopus/SCImago SJR quartiles.
 - **CSV & HTML reports**: Outputs a clean CSV via Polars and a self-contained
   filterable/sortable HTML report.
+
+## How Matching Works
+
+For every non-preprint entry in your `.bib` file, `litbug` runs a multi-pass
+Polars matching pipeline against both **OpenAlex** and **JUFO**:
+
+1. **ISSN match**: Exact match on normalized 8-digit ISSNs (highest precision).
+2. **Normalized title match**: Case-insensitive, accent-stripped title match
+   (`&` normalized to `and`, punctuation collapsed, leading `The` ignored).
+3. **Parenthesis-stripped title match**: Strips trailing qualifiers such as
+   `Nature (London)` if exact title didn't match.
+4. **Alternate titles & abbreviations**: Falls back to OpenAlex alternate titles
+   and JUFO abbreviations/other titles (catching venues like `PNAS` or
+   abbreviated journal names).
+5. **OpenAlex-to-JUFO ISSN bridging**: If a BibTeX entry had no ISSN (or only an
+   abbreviation) and matched OpenAlex by title, `litbug` bridges OpenAlex's
+   resolved ISSNs directly into JUFO so both citation metrics and expert-panel
+   ratings are attached.
+
+Field-normalized **Q1–Q4 quartiles** are computed in Polars across active
+OpenAlex journals/conferences/book series (`>= 20` works, positive 2-year mean
+citedness) grouped by primary academic field. Any venue explicitly rated **JUFO
+Level 0** is always flagged `low_quality=1` even if its raw citation average is
+high.
 
 ## Installation
 
@@ -73,27 +107,28 @@ uv run litbug --help
 ## Usage
 
 ```bash
-# Analyze a BibTeX file (outputs refs_report.csv and refs_report.html)
-uv run litbug refs.bib
+# Analyze a BibTeX file using OpenAlex + JUFO (auto-downloads once and caches)
+litbug refs.bib
 
 # Put reports in a specific directory
-uv run litbug refs.bib -o reports/
+litbug refs.bib -o reports/
 
-# Customize quality threshold (e.g., accept Q1 and Q2)
-uv run litbug refs.bib --min-quartile Q2
+# Customize quality thresholds (e.g., accept Q1–Q2 and require JUFO Level >= 1)
+litbug refs.bib --min-quartile Q2 --min-jufo-level 1
 
 # Also flag preprints as low quality
-uv run litbug refs.bib --flag-preprints
+litbug refs.bib --flag-preprints
 
 # Omit the binary low_quality column
-uv run litbug refs.bib --no-low-quality
+litbug refs.bib --no-low-quality
 
-# Check for or force-download the latest SCImago CSV
-uv run litbug update --force
+# Refresh cached OpenAlex + JUFO data manually
+litbug update --force
 
-# Use or import a browser-downloaded SCImago CSV (e.g., if Cloudflare blocks CLI fetches)
-uv run litbug import ~/Downloads/scimagojr_2025.csv
-uv run litbug refs.bib --scimago-csv ~/Downloads/scimagojr_2025.csv
+# Optional: use a browser-downloaded SCImago CSV for official SJR quartiles
+litbug refs.bib --scimago-csv ~/Downloads/"scimagojr 2025.csv"
+litbug import ~/Downloads/"scimagojr 2025.csv"
+litbug refs.bib --source scimago --offline
 ```
 
 ## Development
@@ -110,6 +145,7 @@ uv run pytest
 ## Disclaimer
 
 This tool was built in collaboration with Google Gemini (Gemini 4 Neon) using
-Google Antigravity. Journal rankings come from SCImago Journal & Country Rank
-(SJR); please double-check any flagged or unmatched entries before using results
-in formal publications or supplementary materials.
+Google Antigravity. Default journal metrics combine OpenAlex (CC0) and the
+Finnish Publication Forum (JUFO), with optional SCImago (SJR) CSV support;
+please double-check any flagged or unmatched entries before using results in
+formal publications or supplementary materials.

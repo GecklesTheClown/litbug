@@ -9,6 +9,7 @@ import pytest
 
 import litbug.cli as cli_module
 from litbug.cli import main as cli_main
+from litbug.openalex_jufo import CachedSource
 from litbug.scimago import ScimagoDataset
 
 CLI_SAMPLE_SCIMAGO = (
@@ -109,6 +110,8 @@ def test_cli_import_and_offline_run(tmp_path: pathlib.Path) -> None:
         cli_main(
             [
                 str(bib_file),
+                "--source",
+                "scimago",
                 "--offline",
                 "--cache-dir",
                 str(cache_dir),
@@ -159,15 +162,51 @@ def test_cli_update_subcommand(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    fake_path = tmp_path / "scimago_2025.csv"
-    fake_path.write_text(CLI_SAMPLE_SCIMAGO, encoding="utf-8")
+    fake_scimago = tmp_path / "scimago_2025.csv"
+    fake_scimago.write_text(CLI_SAMPLE_SCIMAGO, encoding="utf-8")
 
-    def fake_ensure(**_kwargs: object) -> ScimagoDataset:
-        return ScimagoDataset(year=2025, path=fake_path, source="downloaded")
-
-    monkeypatch.setattr(cli_module, "ensure_scimago_csv", fake_ensure)
-    assert cli_main(["update", "--force", "--cache-dir", str(tmp_path)]) == 0
+    monkeypatch.setattr(
+        cli_module,
+        "ensure_scimago_csv",
+        lambda **_kw: ScimagoDataset(
+            year=2025, path=fake_scimago, source="downloaded"
+        ),
+    )
+    assert (
+        cli_main(
+            [
+                "update",
+                "--source",
+                "scimago",
+                "--force",
+                "--cache-dir",
+                str(tmp_path),
+            ]
+        )
+        == 0
+    )
     assert "SCImago 2025 CSV ready (downloaded)" in capsys.readouterr().out
+
+    fake_oa = tmp_path / "openalex_sources.parquet"
+    fake_jufo = tmp_path / "jufo_channels.parquet"
+    monkeypatch.setattr(
+        cli_module,
+        "ensure_openalex_parquet",
+        lambda **_kw: CachedSource(
+            path=fake_oa, version="2026-10-14", source="downloaded"
+        ),
+    )
+    monkeypatch.setattr(
+        cli_module,
+        "ensure_jufo_parquet",
+        lambda **_kw: CachedSource(
+            path=fake_jufo, version="2026-12-15", source="downloaded"
+        ),
+    )
+    assert cli_main(["update", "--cache-dir", str(tmp_path)]) == 0
+    out_text = capsys.readouterr().out
+    assert "OpenAlex (2026-10-14, downloaded)" in out_text
+    assert "JUFO (2026-12-15, downloaded)" in out_text
 
 
 def test_cli_handles_missing_and_directory_paths(
@@ -216,3 +255,88 @@ def test_cli_handles_empty_bib_file(tmp_path: pathlib.Path) -> None:
     df = pl.read_csv(out_dir / "empty_report.csv")
     assert df.height == 0
     assert (out_dir / "empty_report.html").exists()
+
+
+def test_cli_default_openalex_jufo_mode_end_to_end(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    oa_path = tmp_path / "openalex_sources.parquet"
+    jufo_path = tmp_path / "jufo_channels.parquet"
+
+    pl.DataFrame(
+        [
+            {
+                "openalex_id": "https://openalex.org/S1",
+                "oa_title": "Nature",
+                "oa_alt_titles": [],
+                "oa_type": "journal",
+                "is_core": True,
+                "is_in_doaj": False,
+                "is_preprint_repo": False,
+                "oa_publisher": "Nature Portfolio",
+                "oa_country": "GB",
+                "works_count": 50000,
+                "cited_by_count": 9000000,
+                "two_yr_impact": 45.0,
+                "h_index": 1400,
+                "oa_field": "Medicine",
+                "oa_issns": ["00280836"],
+                "oa_quartile": "Q1",
+            }
+        ]
+    ).write_parquet(oa_path)
+    pl.DataFrame(
+        [
+            {
+                "jufo_id": "1001",
+                "jufo_name": "Nature",
+                "jufo_alt_titles": [],
+                "jufo_issns": ["00280836"],
+                "jufo_level": 3,
+                "norway_level": 2,
+                "jufo_type": "Lehti/Sarja",
+                "jufo_country": "UNITED KINGDOM",
+                "jufo_publisher": "Nature Portfolio",
+            }
+        ],
+        schema={
+            "jufo_id": pl.String,
+            "jufo_name": pl.String,
+            "jufo_alt_titles": pl.List(pl.String),
+            "jufo_issns": pl.List(pl.String),
+            "jufo_level": pl.Int8,
+            "norway_level": pl.Int8,
+            "jufo_type": pl.String,
+            "jufo_country": pl.String,
+            "jufo_publisher": pl.String,
+        },
+    ).write_parquet(jufo_path)
+
+    monkeypatch.setattr(
+        cli_module,
+        "ensure_openalex_parquet",
+        lambda **_kw: CachedSource(
+            path=oa_path, version="2026-10-14", source="cache"
+        ),
+    )
+    monkeypatch.setattr(
+        cli_module,
+        "ensure_jufo_parquet",
+        lambda **_kw: CachedSource(
+            path=jufo_path, version="2026-12-15", source="cache"
+        ),
+    )
+
+    bib_file = tmp_path / "refs.bib"
+    bib_file.write_text(CLI_SAMPLE_BIB, encoding="utf-8")
+    out_dir = tmp_path / "oa_out"
+
+    assert cli_main([str(bib_file), "-o", str(out_dir)]) == 0
+    df = pl.read_csv(out_dir / "refs_report.csv")
+    assert "oa_quartile" in df.columns
+    assert "jufo_level" in df.columns
+    html_text = (out_dir / "refs_report.html").read_text(encoding="utf-8")
+    assert "OpenAlex (2026-10-14) + JUFO" in html_text
+    assert "Level 3 (Top)" in html_text
+    assert "JUFO L0" in html_text

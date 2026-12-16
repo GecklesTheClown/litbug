@@ -1,0 +1,457 @@
+"""Tests for OpenAlex Parquet, JUFO zip caching, and combined matching."""
+
+from __future__ import annotations
+
+import datetime
+import io
+import json
+import pathlib
+import zipfile
+
+import polars as pl
+import pytest
+
+from litbug.bib import parse_bib_string
+from litbug.matcher import match_entries_openalex_jufo
+from litbug.openalex_jufo import (
+    OPENALEX_MANIFEST_URL,
+    compute_openalex_quartiles,
+    ensure_jufo_parquet,
+    ensure_openalex_parquet,
+    parse_jufo_zip_bytes,
+)
+
+
+def _make_raw_openalex_part_bytes() -> bytes:
+    """Builds an in-memory Parquet file matching OpenAlex's real S3 schema."""
+    rows = [
+        # 4 Medicine journals so Q1, Q2, Q3, Q4 are each represented cleanly.
+        {
+            "id": "https://openalex.org/S1",
+            "display_name": "Nature",
+            "alternate_titles": ["Nature (London)"],
+            "issn_l": "0028-0836",
+            "issn": ["0028-0836", "1476-4687"],
+            "type": "journal",
+            "is_core": True,
+            "is_in_doaj": False,
+            "is_preprint_repository": False,
+            "host_organization_name": "Nature Portfolio",
+            "country_code": "GB",
+            "works_count": 50000,
+            "cited_by_count": 9000000,
+            "summary_stats": {
+                "2yr_mean_citedness": 45.0,
+                "h_index": 1400,
+                "i10_index": 100000,
+            },
+            "topics": [
+                {
+                    "id": "T1",
+                    "display_name": "Genetics",
+                    "count": 100,
+                    "subfield": {"id": "SF1", "display_name": "Genetics"},
+                    "field": {"id": "F1", "display_name": "Medicine"},
+                    "domain": {"id": "D1", "display_name": "Health Sciences"},
+                }
+            ],
+        },
+        {
+            "id": "https://openalex.org/S2",
+            "display_name": "Proceedings of the National Academy of Sciences",
+            "alternate_titles": ["PNAS"],
+            "issn_l": "0027-8424",
+            "issn": ["0027-8424", "1091-6490"],
+            "type": "journal",
+            "is_core": True,
+            "is_in_doaj": False,
+            "is_preprint_repository": False,
+            "host_organization_name": "NAS",
+            "country_code": "US",
+            "works_count": 40000,
+            "cited_by_count": 6000000,
+            "summary_stats": {
+                "2yr_mean_citedness": 12.0,
+                "h_index": 800,
+                "i10_index": 80000,
+            },
+            "topics": [
+                {
+                    "id": "T2",
+                    "display_name": "Biology",
+                    "count": 100,
+                    "subfield": {"id": "SF2", "display_name": "Biology"},
+                    "field": {"id": "F1", "display_name": "Medicine"},
+                    "domain": {"id": "D1", "display_name": "Health Sciences"},
+                }
+            ],
+        },
+        {
+            "id": "https://openalex.org/S3",
+            "display_name": "Controversial Mega Journal",
+            "alternate_titles": [],
+            "issn_l": "2222-3333",
+            "issn": ["2222-3333"],
+            "type": "journal",
+            "is_core": True,
+            "is_in_doaj": True,
+            "is_preprint_repository": False,
+            "host_organization_name": "MegaPub",
+            "country_code": "CH",
+            "works_count": 10000,
+            "cited_by_count": 200000,
+            "summary_stats": {
+                "2yr_mean_citedness": 50.0,
+                "h_index": 200,
+                "i10_index": 5000,
+            },
+            "topics": [
+                {
+                    "id": "T3",
+                    "display_name": "Medicine",
+                    "count": 100,
+                    "subfield": {"id": "SF1", "display_name": "Medicine"},
+                    "field": {"id": "F1", "display_name": "Medicine"},
+                    "domain": {"id": "D1", "display_name": "Health Sciences"},
+                }
+            ],
+        },
+        {
+            "id": "https://openalex.org/S4",
+            "display_name": "Mid Tier Medical Journal",
+            "alternate_titles": [],
+            "issn_l": "3333-4444",
+            "issn": ["3333-4444"],
+            "type": "journal",
+            "is_core": True,
+            "is_in_doaj": False,
+            "is_preprint_repository": False,
+            "host_organization_name": "MedPress",
+            "country_code": "US",
+            "works_count": 500,
+            "cited_by_count": 3000,
+            "summary_stats": {
+                "2yr_mean_citedness": 3.0,
+                "h_index": 45,
+                "i10_index": 200,
+            },
+            "topics": [
+                {
+                    "id": "T4",
+                    "display_name": "Medicine",
+                    "count": 100,
+                    "subfield": {"id": "SF1", "display_name": "Medicine"},
+                    "field": {"id": "F1", "display_name": "Medicine"},
+                    "domain": {"id": "D1", "display_name": "Health Sciences"},
+                }
+            ],
+        },
+        {
+            "id": "https://openalex.org/S5",
+            "display_name": "Low Tier Bulletin",
+            "alternate_titles": [],
+            "issn_l": "4444-5555",
+            "issn": ["4444-5555"],
+            "type": "journal",
+            "is_core": False,
+            "is_in_doaj": False,
+            "is_preprint_repository": False,
+            "host_organization_name": "SmallPress",
+            "country_code": "US",
+            "works_count": 200,
+            "cited_by_count": 100,
+            "summary_stats": {
+                "2yr_mean_citedness": 0.4,
+                "h_index": 5,
+                "i10_index": 3,
+            },
+            "topics": [
+                {
+                    "id": "T5",
+                    "display_name": "Medicine",
+                    "count": 100,
+                    "subfield": {"id": "SF1", "display_name": "Medicine"},
+                    "field": {"id": "F1", "display_name": "Medicine"},
+                    "domain": {"id": "D1", "display_name": "Health Sciences"},
+                }
+            ],
+        },
+        {
+            "id": "https://openalex.org/S6",
+            "display_name": "Tiny Open Repo",
+            "alternate_titles": [],
+            "issn_l": None,
+            "issn": [],
+            "type": "repository",
+            "is_core": False,
+            "is_in_doaj": False,
+            "is_preprint_repository": True,
+            "host_organization_name": "UniRepo",
+            "country_code": "DE",
+            "works_count": 500,
+            "cited_by_count": 50,
+            "summary_stats": {
+                "2yr_mean_citedness": 0.1,
+                "h_index": 3,
+                "i10_index": 1,
+            },
+            "topics": [],
+        },
+    ]
+    buf = io.BytesIO()
+    pl.DataFrame(rows).write_parquet(buf)
+    return buf.getvalue()
+
+
+def _make_jufo_zip_bytes() -> bytes:
+    records = [
+        {
+            "Jufo_ID": "1001",
+            "Name": "Nature",
+            "Abbreviation": "",
+            "Other_Title": "",
+            "ISSNL": "0028-0836",
+            "ISSN1": "0028-0836",
+            "ISSN2": "1476-4687",
+            "Type": "Lehti/Sarja",
+            "Country": "UNITED KINGDOM",
+            "Publisher": "Nature Portfolio",
+            "Level": "3",
+            "Norway_Level": "2",
+        },
+        {
+            "Jufo_ID": "1002",
+            "Name": (
+                "Proceedings of the National Academy of Sciences of the USA"
+            ),
+            "Abbreviation": "PNAS",
+            "Other_Title": "",
+            "ISSNL": "0027-8424",
+            "ISSN1": "0027-8424",
+            "ISSN2": "",
+            "Type": "Lehti/Sarja",
+            "Country": "UNITED STATES",
+            "Publisher": "NAS",
+            "Level": "3",
+            "Norway_Level": "2",
+        },
+        {
+            "Jufo_ID": "1003",
+            "Name": "Controversial Mega Journal",
+            "Abbreviation": "",
+            "Other_Title": "",
+            "ISSNL": "2222-3333",
+            "ISSN1": "2222-3333",
+            "ISSN2": "",
+            "Type": "Lehti/Sarja",
+            "Country": "SWITZERLAND",
+            "Publisher": "MegaPub",
+            "Level": "0",
+            "Norway_Level": "0",
+        },
+        {
+            "Jufo_ID": "1004",
+            "Name": "Mid Tier Medical Journal",
+            "Abbreviation": "",
+            "Other_Title": "",
+            "ISSNL": "3333-4444",
+            "ISSN1": "3333-4444",
+            "ISSN2": "",
+            "Type": "Lehti/Sarja",
+            "Country": "UNITED STATES",
+            "Publisher": "MedPress",
+            "Level": "1",
+            "Norway_Level": "1",
+        },
+    ]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("var/www/files/v1.1/massa.json", json.dumps(records))
+    return buf.getvalue()
+
+
+def test_ensure_openalex_and_jufo_download_and_cache(
+    tmp_path: pathlib.Path,
+) -> None:
+    part_bytes = _make_raw_openalex_part_bytes()
+    manifest = {
+        "date": "2026-10-14",
+        "files": [
+            {"url": "s3://openalex/data/parquet/sources/part_0000.parquet"}
+        ],
+    }
+    jufo_bytes = _make_jufo_zip_bytes()
+    calls: list[str] = []
+
+    def fake_get(url: str) -> tuple[bytes, dict[str, str]]:
+        calls.append(url)
+        if url == OPENALEX_MANIFEST_URL:
+            return json.dumps(manifest).encode("utf-8"), {}
+        if url.endswith("part_0000.parquet"):
+            return part_bytes, {}
+        return jufo_bytes, {"etag": '"v1"', "last-modified": "2026-12-15"}
+
+    today = datetime.date(2026, 12, 16)
+    oa = ensure_openalex_parquet(
+        cache_dir=tmp_path, today=today, fetcher=fake_get, show_progress=False
+    )
+    jufo = ensure_jufo_parquet(
+        cache_dir=tmp_path,
+        today=today,
+        fetcher=fake_get,
+        head_fetcher=lambda _u: {"etag": '"v1"'},
+        show_progress=False,
+    )
+    assert oa.source == "downloaded"
+    assert oa.version == "2026-10-14"
+    assert jufo.source == "downloaded"
+    assert len(calls) == 3
+
+    # Same-day second call hits local cache with zero network requests.
+    calls.clear()
+    oa2 = ensure_openalex_parquet(
+        cache_dir=tmp_path, today=today, fetcher=fake_get, show_progress=False
+    )
+    jufo2 = ensure_jufo_parquet(
+        cache_dir=tmp_path,
+        today=today,
+        fetcher=fake_get,
+        head_fetcher=lambda _u: {"etag": '"v1"'},
+        show_progress=False,
+    )
+    assert calls == []
+    assert oa2.source == "cache"
+    assert jufo2.source == "cache"
+
+
+def test_combined_openalex_jufo_matching_and_flagging(
+    tmp_path: pathlib.Path,
+) -> None:
+    part_bytes = _make_raw_openalex_part_bytes()
+    manifest = {
+        "date": "2026-10-14",
+        "files": [
+            {"url": "s3://openalex/data/parquet/sources/part_0000.parquet"}
+        ],
+    }
+    oa = ensure_openalex_parquet(
+        cache_dir=tmp_path,
+        today=datetime.date(2026, 12, 16),
+        fetcher=lambda u: (
+            (json.dumps(manifest).encode("utf-8"), {})
+            if u == OPENALEX_MANIFEST_URL
+            else (part_bytes, {})
+        ),
+        show_progress=False,
+    )
+    oa_df = pl.read_parquet(oa.path)
+    jufo_df = parse_jufo_zip_bytes(_make_jufo_zip_bytes())
+
+    bib = r"""
+    @article{nat2025,
+      author = {Alice},
+      title = {Top Study},
+      journal = {Nature},
+      issn = {0028-0836},
+      year = {2025}
+    }
+    @article{pnas2024,
+      author = {Bob},
+      title = {Abbreviated Venue},
+      journal = {PNAS},
+      year = {2024}
+    }
+    @article{mega2025,
+      author = {Mallory},
+      title = {High Citation Questionable Venue},
+      journal = {Controversial Mega Journal},
+      year = {2025}
+    }
+    @article{low2023,
+      author = {Eve},
+      title = {Lower Tier},
+      journal = {Low Tier Bulletin},
+      year = {2023}
+    }
+    @article{repo2025,
+      author = {Sam},
+      title = {Repo Preprint},
+      journal = {Tiny Open Repo},
+      year = {2025}
+    }
+    """
+    entries = parse_bib_string(bib).entries
+    res = match_entries_openalex_jufo(
+        entries, oa_df, jufo_df, min_quartile="Q2"
+    )
+    by_key = {row["cite_key"]: row for row in res.iter_rows(named=True)}
+
+    # Nature: Q1/Q2 + JUFO Level 3 -> OK.
+    assert by_key["nat2025"]["oa_match_method"] == "issn"
+    assert by_key["nat2025"]["jufo_level"] == 3
+    assert by_key["nat2025"]["norway_level"] == 2
+    assert by_key["nat2025"]["is_core"] == 1
+    assert by_key["nat2025"]["low_quality"] == 0
+
+    # PNAS (no ISSN in .bib): matched OpenAlex via alt_title, then bridged into
+    # JUFO via OpenAlex's resolved ISSN! Ranked 3 of 5 in Medicine -> Q3.
+    assert by_key["pnas2024"]["oa_match_method"] == "alt_title"
+    assert by_key["pnas2024"]["jufo_match_method"] == "openalex_issn"
+    assert by_key["pnas2024"]["oa_quartile"] == "Q3"
+    assert by_key["pnas2024"]["jufo_level"] == 3
+    assert by_key["pnas2024"]["low_quality"] == 1
+
+    # Controversial Mega Journal has highest 2yr impact (Q1), BUT JUFO Level 0
+    # overrides it to Flagged + low_quality = 1!
+    assert by_key["mega2025"]["oa_quartile"] == "Q1"
+    assert by_key["mega2025"]["jufo_level"] == 0
+    assert by_key["mega2025"]["status"] == "Flagged (JUFO L0)"
+    assert by_key["mega2025"]["low_quality"] == 1
+
+    # Low Tier Bulletin: Q4 -> low_quality = 1.
+    assert by_key["low2023"]["oa_quartile"] == "Q4"
+    assert by_key["low2023"]["low_quality"] == 1
+
+    # Matched OpenAlex preprint repository -> upgraded to Preprint, excluded
+    # from low_quality by default.
+    assert by_key["repo2025"]["status"] == "Preprint"
+    assert by_key["repo2025"]["is_preprint"] == 1
+    assert by_key["repo2025"]["low_quality"] == 0
+
+    # min_jufo_level=2 flags journals without JUFO >= 2.
+    strict = match_entries_openalex_jufo(
+        entries, oa_df, jufo_df, min_quartile="Q4", min_jufo_level=2
+    )
+    strict_map = {r["cite_key"]: r for r in strict.iter_rows(named=True)}
+    assert strict_map["nat2025"]["low_quality"] == 0
+    assert strict_map["low2023"]["low_quality"] == 1
+
+    with pytest.raises(ValueError):
+        match_entries_openalex_jufo(entries, oa_df, jufo_df, min_jufo_level=5)
+
+
+def test_compute_openalex_quartiles_empty_dataframe() -> None:
+    empty = pl.DataFrame(
+        schema={
+            "openalex_id": pl.String,
+            "oa_title": pl.String,
+            "oa_alt_titles": pl.List(pl.String),
+            "oa_issn_l": pl.String,
+            "oa_issns_raw": pl.List(pl.String),
+            "oa_type": pl.String,
+            "is_core": pl.Boolean,
+            "is_in_doaj": pl.Boolean,
+            "is_preprint_repo": pl.Boolean,
+            "oa_publisher": pl.String,
+            "oa_country": pl.String,
+            "works_count": pl.Int64,
+            "cited_by_count": pl.Int64,
+            "two_yr_impact": pl.Float64,
+            "h_index": pl.Int64,
+            "oa_field": pl.String,
+        }
+    )
+    out = compute_openalex_quartiles(empty)
+    assert out.height == 0
+    assert "oa_quartile" in out.columns
+    assert "oa_issns" in out.columns

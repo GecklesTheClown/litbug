@@ -1,0 +1,650 @@
+"""OpenAlex Parquet and JUFO Publication Forum downloaders and caches."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import dataclasses
+import datetime
+import io
+import json
+import os
+import pathlib
+import re
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+import zipfile
+from collections.abc import Callable
+
+import polars as pl
+
+from litbug.scimago import DEFAULT_USER_AGENT, get_default_cache_dir
+
+OPENALEX_MANIFEST_URL = (
+    "https://openalex.s3.amazonaws.com/data/parquet/sources/manifest.json"
+)
+OPENALEX_S3_PREFIX = "s3://openalex/"
+OPENALEX_HTTPS_PREFIX = "https://openalex.s3.amazonaws.com/"
+
+JUFO_BULK_URL = "https://jufo-rest.csc.fi/v1.1/massa.json.zip"
+
+OPENALEX_CACHE_FILE = "openalex_sources.parquet"
+JUFO_CACHE_FILE = "jufo_channels.parquet"
+SOURCES_META_FILE = "sources_metadata.json"
+
+_OPENALEX_PARQUET_COLUMNS: list[str] = [
+    "id",
+    "display_name",
+    "alternate_titles",
+    "issn_l",
+    "issn",
+    "type",
+    "is_core",
+    "is_in_doaj",
+    "is_preprint_repository",
+    "host_organization_name",
+    "country_code",
+    "works_count",
+    "cited_by_count",
+    "summary_stats",
+    "topics",
+]
+
+_ISSN_CLEAN_RE = re.compile(r"[^0-9X]")
+_MIN_WORKS_FOR_QUARTILE = 20
+_RANKED_SOURCE_TYPES = ("journal", "book series", "conference")
+
+
+class SourceDownloadError(RuntimeError):
+    """Raised when OpenAlex or JUFO data cannot be downloaded or cached."""
+
+
+@dataclasses.dataclass(frozen=True)
+class CachedSource:
+    """Metadata for a cached OpenAlex or JUFO Parquet dataset.
+
+    Attributes:
+        path: Filesystem path to the local Parquet file.
+        version: Snapshot date (OpenAlex) or ETag/date (JUFO).
+        source: Either ``"cache"`` or ``"downloaded"``.
+        warning: Optional non-fatal warning when falling back to cache.
+    """
+
+    path: pathlib.Path
+    version: str
+    source: str
+    warning: str | None = None
+
+
+def _atomic_write_file(
+    dest_path: pathlib.Path,
+    writer: Callable[[pathlib.Path], None],
+) -> None:
+    """Writes to a temporary sibling file and atomically swaps it into place."""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: pathlib.Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=dest_path.parent,
+            prefix=f".{dest_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = pathlib.Path(handle.name)
+        writer(tmp_path)
+        os.replace(tmp_path, dest_path)
+    except BaseException:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _load_meta(cache_dir: pathlib.Path) -> dict[str, str]:
+    meta_path = cache_dir / SOURCES_META_FILE
+    if not meta_path.exists():
+        return {}
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): str(v) for k, v in data.items() if v is not None}
+
+
+def _save_meta(cache_dir: pathlib.Path, updates: dict[str, str]) -> None:
+    current = _load_meta(cache_dir)
+    current.update(updates)
+    payload = json.dumps(current, indent=2).encode("utf-8")
+    _atomic_write_file(
+        cache_dir / SOURCES_META_FILE,
+        lambda path: path.write_bytes(payload),
+    )
+
+
+def _http_get(url: str, timeout: float = 60.0) -> tuple[bytes, dict[str, str]]:
+    request = urllib.request.Request(
+        url, headers={"User-Agent": DEFAULT_USER_AGENT}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            headers = {k.lower(): v for k, v in response.headers.items()}
+            return response.read(), headers
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise SourceDownloadError(f"Failed to download {url}: {exc}") from exc
+
+
+def _http_head(url: str, timeout: float = 20.0) -> dict[str, str]:
+    request = urllib.request.Request(
+        url,
+        method="HEAD",
+        headers={"User-Agent": DEFAULT_USER_AGENT},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return {k.lower(): v for k, v in response.headers.items()}
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise SourceDownloadError(f"Failed to check {url}: {exc}") from exc
+
+
+def _clean_issn_token(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    cleaned = _ISSN_CLEAN_RE.sub("", str(raw).upper())
+    return cleaned if len(cleaned) == 8 else None
+
+
+def _project_openalex_part(raw_parquet: bytes) -> pl.DataFrame:
+    """Reads one OpenAlex Parquet part and extracts compact journal columns."""
+    raw_df = pl.read_parquet(
+        io.BytesIO(raw_parquet), columns=_OPENALEX_PARQUET_COLUMNS
+    )
+    return raw_df.select(
+        [
+            pl.col("id").cast(pl.String).alias("openalex_id"),
+            pl.col("display_name")
+            .cast(pl.String)
+            .str.strip_chars()
+            .alias("oa_title"),
+            pl.col("alternate_titles")
+            .fill_null(pl.lit([], dtype=pl.List(pl.String)))
+            .alias("oa_alt_titles"),
+            pl.col("issn_l").cast(pl.String).alias("oa_issn_l"),
+            pl.col("issn")
+            .fill_null(pl.lit([], dtype=pl.List(pl.String)))
+            .alias("oa_issns_raw"),
+            pl.col("type").cast(pl.String).alias("oa_type"),
+            pl.col("is_core")
+            .fill_null(False)
+            .cast(pl.Boolean)
+            .alias("is_core"),
+            pl.col("is_in_doaj")
+            .fill_null(False)
+            .cast(pl.Boolean)
+            .alias("is_in_doaj"),
+            pl.col("is_preprint_repository")
+            .fill_null(False)
+            .cast(pl.Boolean)
+            .alias("is_preprint_repo"),
+            pl.col("host_organization_name")
+            .cast(pl.String)
+            .alias("oa_publisher"),
+            pl.col("country_code").cast(pl.String).alias("oa_country"),
+            pl.col("works_count")
+            .fill_null(0)
+            .cast(pl.Int64)
+            .alias("works_count"),
+            pl.col("cited_by_count")
+            .fill_null(0)
+            .cast(pl.Int64)
+            .alias("cited_by_count"),
+            pl.col("summary_stats")
+            .struct.field("2yr_mean_citedness")
+            .cast(pl.Float64)
+            .alias("two_yr_impact"),
+            pl.col("summary_stats")
+            .struct.field("h_index")
+            .cast(pl.Int64)
+            .alias("h_index"),
+            pl.col("topics")
+            .list.first()
+            .struct.field("field")
+            .struct.field("display_name")
+            .cast(pl.String)
+            .alias("oa_field"),
+        ]
+    )
+
+
+def compute_openalex_quartiles(sources_df: pl.DataFrame) -> pl.DataFrame:
+    """Computes field-normalized Q1–Q4 quartiles from OpenAlex 2-year impact.
+
+    Active journals, book series, and conferences with a primary field, at least
+    20 works, and positive ``two_yr_impact`` are ranked within each ``oa_field``
+    (highest ``two_yr_impact`` in Q1, ties broken by ``h_index``).
+
+    Args:
+        sources_df: Projected OpenAlex sources DataFrame.
+
+    Returns:
+        DataFrame with normalized ``oa_issns`` list and ``oa_quartile`` column.
+    """
+    if sources_df.height == 0:
+        return sources_df.with_columns(
+            [
+                pl.lit([], dtype=pl.List(pl.String)).alias("oa_issns"),
+                pl.lit(None, dtype=pl.String).alias("oa_quartile"),
+            ]
+        ).drop(["oa_issn_l", "oa_issns_raw"])
+
+    norm_issns: list[list[str]] = []
+    issn_l_col = sources_df.get_column("oa_issn_l").to_list()
+    issn_list_col = sources_df.get_column("oa_issns_raw").to_list()
+    for issn_l, issn_list in zip(issn_l_col, issn_list_col, strict=True):
+        seen: list[str] = []
+        candidates = [issn_l, *(issn_list or [])]
+        for token in candidates:
+            cleaned = _clean_issn_token(token)
+            if cleaned and cleaned not in seen:
+                seen.append(cleaned)
+        norm_issns.append(seen)
+
+    eligible_mask = (
+        pl.col("oa_type").is_in(list(_RANKED_SOURCE_TYPES))
+        & pl.col("oa_field").is_not_null()
+        & (pl.col("works_count") >= _MIN_WORKS_FOR_QUARTILE)
+        & pl.col("two_yr_impact").is_not_null()
+        & (pl.col("two_yr_impact") > 0.0)
+    )
+
+    df = sources_df.with_columns(
+        [
+            pl.Series("oa_issns", norm_issns, dtype=pl.List(pl.String)),
+            eligible_mask.alias("_eligible"),
+        ]
+    )
+
+    # Rank eligible sources descending by 2-year impact within each field.
+    eligible_score = (
+        pl.when(pl.col("_eligible"))
+        .then(pl.col("two_yr_impact"))
+        .otherwise(None)
+    )
+    field_rank = eligible_score.rank(method="average", descending=True).over(
+        "oa_field"
+    )
+    field_count = pl.col("_eligible").cast(pl.Int64).sum().over("oa_field")
+    pct = field_rank / field_count
+
+    quartile_expr = (
+        pl.when(~pl.col("_eligible") | (field_count == 0))
+        .then(pl.lit(None, dtype=pl.String))
+        .when(pct <= 0.25)
+        .then(pl.lit("Q1"))
+        .when(pct <= 0.50)
+        .then(pl.lit("Q2"))
+        .when(pct <= 0.75)
+        .then(pl.lit("Q3"))
+        .otherwise(pl.lit("Q4"))
+        .alias("oa_quartile")
+    )
+
+    return df.with_columns(quartile_expr).drop(
+        ["_eligible", "oa_issn_l", "oa_issns_raw"]
+    )
+
+
+def ensure_openalex_parquet(
+    cache_dir: pathlib.Path | None = None,
+    force_update: bool = False,
+    offline: bool = False,
+    today: datetime.date | None = None,
+    fetcher: Callable[[str], tuple[bytes, dict[str, str]]] | None = None,
+    max_workers: int = 8,
+    show_progress: bool = True,
+) -> CachedSource:
+    """Ensures a local, up-to-date OpenAlex sources Parquet cache exists.
+
+    Checks OpenAlex's S3 manifest at most once per day (unless ``force_update``
+    is set) and rebuilds the local Parquet cache only when a newer snapshot date
+    is published.
+
+    Args:
+        cache_dir: Cache directory override.
+        force_update: Re-check and re-download even if checked today.
+        offline: Use cached Parquet only without network access.
+        today: Optional date override for deterministic tests.
+        fetcher: Optional HTTP GET override ``(url) -> (bytes, headers)``.
+        max_workers: Parallel download threads for Parquet parts.
+        show_progress: Emit brief download status lines to stderr.
+
+    Returns:
+        ``CachedSource`` pointing to the local OpenAlex Parquet file.
+
+    Raises:
+        SourceDownloadError: If no cache exists and downloading fails.
+    """
+    resolved_cache = cache_dir or get_default_cache_dir()
+    resolved_today = today or datetime.date.today()
+    get_fn = fetcher or _http_get
+    cache_path = resolved_cache / OPENALEX_CACHE_FILE
+    meta = _load_meta(resolved_cache)
+    cached_date = meta.get("openalex_date", "unknown")
+
+    if offline:
+        if cache_path.exists():
+            return CachedSource(
+                path=cache_path, version=cached_date, source="cache"
+            )
+        raise SourceDownloadError(
+            "No cached OpenAlex sources found and --offline was set. "
+            "Run 'litbug update' while online first."
+        )
+
+    checked_today = (
+        meta.get("openalex_last_checked") == resolved_today.isoformat()
+    )
+    if cache_path.exists() and not force_update and checked_today:
+        return CachedSource(
+            path=cache_path, version=cached_date, source="cache"
+        )
+
+    try:
+        manifest_bytes, _ = get_fn(OPENALEX_MANIFEST_URL)
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+        remote_date = str(manifest.get("date") or "unknown")
+        file_entries = manifest.get("files") or []
+    except (SourceDownloadError, json.JSONDecodeError, UnicodeDecodeError) as e:
+        if cache_path.exists():
+            _save_meta(
+                resolved_cache,
+                {"openalex_last_checked": resolved_today.isoformat()},
+            )
+            return CachedSource(
+                path=cache_path,
+                version=cached_date,
+                source="cache",
+                warning=(
+                    f"Could not check OpenAlex updates ({e}); "
+                    f"using cached {cached_date} snapshot."
+                ),
+            )
+        raise SourceDownloadError(
+            f"Could not fetch OpenAlex manifest: {e}"
+        ) from e
+
+    if cache_path.exists() and not force_update and remote_date == cached_date:
+        _save_meta(
+            resolved_cache,
+            {"openalex_last_checked": resolved_today.isoformat()},
+        )
+        return CachedSource(
+            path=cache_path, version=cached_date, source="cache"
+        )
+
+    urls = [
+        str(entry["url"]).replace(OPENALEX_S3_PREFIX, OPENALEX_HTTPS_PREFIX)
+        for entry in file_entries
+        if isinstance(entry, dict) and entry.get("url")
+    ]
+    if not urls:
+        raise SourceDownloadError(
+            "OpenAlex manifest contained no Parquet URLs."
+        )
+
+    if show_progress:
+        print(
+            f"Downloading OpenAlex sources snapshot ({remote_date}, "
+            f"{len(urls)} parts)...",
+            file=sys.stderr,
+        )
+
+    def _download_and_project(url: str) -> pl.DataFrame:
+        raw, _ = get_fn(url)
+        return _project_openalex_part(raw)
+
+    try:
+        parts: list[pl.DataFrame] = []
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(1, min(max_workers, len(urls)))
+        ) as pool:
+            for part_df in pool.map(_download_and_project, urls):
+                parts.append(part_df)
+        combined = pl.concat(parts, how="vertical_relaxed")
+        enriched = compute_openalex_quartiles(combined)
+        _atomic_write_file(
+            cache_path,
+            lambda path: enriched.write_parquet(path, compression="zstd"),
+        )
+        _save_meta(
+            resolved_cache,
+            {
+                "openalex_date": remote_date,
+                "openalex_last_checked": resolved_today.isoformat(),
+            },
+        )
+        return CachedSource(
+            path=cache_path, version=remote_date, source="downloaded"
+        )
+    except Exception as exc:
+        if cache_path.exists():
+            return CachedSource(
+                path=cache_path,
+                version=cached_date,
+                source="cache",
+                warning=(
+                    f"OpenAlex download failed ({exc}); "
+                    f"using cached {cached_date} snapshot."
+                ),
+            )
+        raise SourceDownloadError(
+            f"Failed to download OpenAlex sources snapshot: {exc}"
+        ) from exc
+
+
+def parse_jufo_zip_bytes(zip_bytes: bytes) -> pl.DataFrame:
+    """Parses JUFO ``massa.json.zip`` bytes into a compact Polars DataFrame.
+
+    Args:
+        zip_bytes: Raw bytes of ``massa.json.zip``.
+
+    Returns:
+        Normalized JUFO Polars DataFrame with columns ``jufo_id``,
+        ``jufo_name``, ``jufo_alt_titles``, ``jufo_issns``, ``jufo_level``,
+        ``norway_level``, ``jufo_type``, ``jufo_country``, and
+        ``jufo_publisher``.
+
+    Raises:
+        SourceDownloadError: If the zip archive or JSON payload is invalid.
+    """
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as archive:
+            names = [n for n in archive.namelist() if n.endswith(".json")]
+            if not names:
+                raise SourceDownloadError("JUFO zip contained no JSON file.")
+            records = json.loads(archive.read(names[0]).decode("utf-8"))
+    except (zipfile.BadZipFile, json.JSONDecodeError, UnicodeDecodeError) as e:
+        raise SourceDownloadError(f"Invalid JUFO zip payload: {e}") from e
+
+    if not isinstance(records, list):
+        raise SourceDownloadError("Expected a JSON list in JUFO massa.json.")
+
+    schema = {
+        "jufo_id": pl.String,
+        "jufo_name": pl.String,
+        "jufo_alt_titles": pl.List(pl.String),
+        "jufo_issns": pl.List(pl.String),
+        "jufo_level": pl.Int8,
+        "norway_level": pl.Int8,
+        "jufo_type": pl.String,
+        "jufo_country": pl.String,
+        "jufo_publisher": pl.String,
+    }
+    if not records:
+        return pl.DataFrame(schema=schema)
+
+    def _parse_level(raw: object) -> int | None:
+        text = str(raw or "").strip()
+        if text in ("0", "1", "2", "3"):
+            return int(text)
+        return None
+
+    rows: list[dict[str, object]] = []
+    for item in records:
+        if not isinstance(item, dict):
+            continue
+        issns: list[str] = []
+        for key in ("ISSNL", "ISSN1", "ISSN2"):
+            cleaned = _clean_issn_token(item.get(key))
+            if cleaned and cleaned not in issns:
+                issns.append(cleaned)
+
+        alt_titles: list[str] = []
+        abbr = str(item.get("Abbreviation") or "").strip()
+        if abbr:
+            alt_titles.append(abbr)
+        other_raw = str(item.get("Other_Title") or "")
+        for part in other_raw.split(";"):
+            cleaned_part = part.strip()
+            if cleaned_part and cleaned_part not in alt_titles:
+                alt_titles.append(cleaned_part)
+
+        rows.append(
+            {
+                "jufo_id": str(item.get("Jufo_ID") or "").strip(),
+                "jufo_name": str(item.get("Name") or "").strip(),
+                "jufo_alt_titles": alt_titles,
+                "jufo_issns": issns,
+                "jufo_level": _parse_level(item.get("Level")),
+                "norway_level": _parse_level(item.get("Norway_Level")),
+                "jufo_type": str(item.get("Type") or "").strip(),
+                "jufo_country": str(item.get("Country") or "").strip(),
+                "jufo_publisher": str(item.get("Publisher") or "").strip(),
+            }
+        )
+
+    return pl.DataFrame(rows, schema=schema)
+
+
+def ensure_jufo_parquet(
+    cache_dir: pathlib.Path | None = None,
+    force_update: bool = False,
+    offline: bool = False,
+    today: datetime.date | None = None,
+    fetcher: Callable[[str], tuple[bytes, dict[str, str]]] | None = None,
+    head_fetcher: Callable[[str], dict[str, str]] | None = None,
+    show_progress: bool = True,
+) -> CachedSource:
+    """Ensures a local, up-to-date JUFO Publication Forum Parquet cache exists.
+
+    Checks ``ETag`` / ``Last-Modified`` via HTTP HEAD at most once per day
+    (unless ``force_update`` is set) and re-downloads ``massa.json.zip`` only
+    when the remote version changes.
+
+    Args:
+        cache_dir: Cache directory override.
+        force_update: Re-download even if checked today.
+        offline: Use cached Parquet only without network access.
+        today: Optional date override for deterministic tests.
+        fetcher: Optional HTTP GET override ``(url) -> (bytes, headers)``.
+        head_fetcher: Optional HTTP HEAD override ``(url) -> headers``.
+        show_progress: Emit brief download status lines to stderr.
+
+    Returns:
+        ``CachedSource`` pointing to the local JUFO Parquet file.
+
+    Raises:
+        SourceDownloadError: If no cache exists and downloading fails.
+    """
+    resolved_cache = cache_dir or get_default_cache_dir()
+    resolved_today = today or datetime.date.today()
+    get_fn = fetcher or _http_get
+    head_fn = head_fetcher or _http_head
+    cache_path = resolved_cache / JUFO_CACHE_FILE
+    meta = _load_meta(resolved_cache)
+    cached_etag = meta.get("jufo_etag", "")
+    cached_version = meta.get("jufo_updated", "unknown")
+
+    if offline:
+        if cache_path.exists():
+            return CachedSource(
+                path=cache_path, version=cached_version, source="cache"
+            )
+        raise SourceDownloadError(
+            "No cached JUFO dataset found and --offline was set. "
+            "Run 'litbug update' while online first."
+        )
+
+    checked_today = meta.get("jufo_last_checked") == resolved_today.isoformat()
+    if cache_path.exists() and not force_update and checked_today:
+        return CachedSource(
+            path=cache_path, version=cached_version, source="cache"
+        )
+
+    if cache_path.exists() and not force_update:
+        try:
+            head_headers = head_fn(JUFO_BULK_URL)
+            remote_etag = head_headers.get("etag", "")
+            if remote_etag and remote_etag == cached_etag:
+                _save_meta(
+                    resolved_cache,
+                    {"jufo_last_checked": resolved_today.isoformat()},
+                )
+                return CachedSource(
+                    path=cache_path, version=cached_version, source="cache"
+                )
+        except SourceDownloadError as exc:
+            _save_meta(
+                resolved_cache,
+                {"jufo_last_checked": resolved_today.isoformat()},
+            )
+            return CachedSource(
+                path=cache_path,
+                version=cached_version,
+                source="cache",
+                warning=(
+                    f"Could not check JUFO updates ({exc}); "
+                    f"using cached {cached_version} data."
+                ),
+            )
+
+    if show_progress:
+        print(
+            "Downloading JUFO Publication Forum dataset (~4 MB)...",
+            file=sys.stderr,
+        )
+
+    try:
+        zip_bytes, headers = get_fn(JUFO_BULK_URL)
+        jufo_df = parse_jufo_zip_bytes(zip_bytes)
+        _atomic_write_file(
+            cache_path,
+            lambda path: jufo_df.write_parquet(path, compression="zstd"),
+        )
+        version_label = (
+            headers.get("last-modified") or resolved_today.isoformat()
+        )
+        _save_meta(
+            resolved_cache,
+            {
+                "jufo_etag": headers.get("etag", ""),
+                "jufo_updated": version_label,
+                "jufo_last_checked": resolved_today.isoformat(),
+            },
+        )
+        return CachedSource(
+            path=cache_path, version=version_label, source="downloaded"
+        )
+    except SourceDownloadError as exc:
+        if cache_path.exists():
+            return CachedSource(
+                path=cache_path,
+                version=cached_version,
+                source="cache",
+                warning=(
+                    f"JUFO download failed ({exc}); "
+                    f"using cached {cached_version} data."
+                ),
+            )
+        raise
