@@ -13,6 +13,7 @@ import pathlib
 import re
 import sys
 import tempfile
+import time
 import unicodedata
 import urllib.error
 import urllib.request
@@ -146,14 +147,128 @@ def _save_meta(cache_dir: pathlib.Path, updates: dict[str, str]) -> None:
     )
 
 
-def _http_get(url: str, timeout: float = 60.0) -> tuple[bytes, dict[str, str]]:
+_CHUNK_SIZE = 65536
+
+
+class _ProgressBar:
+    """Minimal zero-dependency terminal progress bar rendered on stderr."""
+
+    def __init__(
+        self,
+        label: str,
+        total: int | None = None,
+        *,
+        unit: str = "B",
+        enabled: bool = True,
+        stream: io.TextIOBase | None = None,
+        width: int = 24,
+    ) -> None:
+        self._label = label
+        self._total = total if (total is not None and total > 0) else None
+        self._unit = unit
+        self._enabled = enabled
+        self._stream = stream if stream is not None else sys.stderr
+        self._width = width
+        self._is_tty = bool(
+            enabled
+            and hasattr(self._stream, "isatty")
+            and self._stream.isatty()
+        )
+        self._current = 0
+        self._extra_bytes = 0
+        self._last_draw = 0.0
+        self._finished = False
+        if self._is_tty:
+            self._stream.write(self._format_line())
+            self._stream.flush()
+
+    def _format_line(self) -> str:
+        if self._unit == "B":
+            cur_mb = self._current / 1_000_000
+            if self._total is not None:
+                tot_mb = self._total / 1_000_000
+                ratio = min(1.0, self._current / self._total)
+                filled = int(round(ratio * self._width))
+                bar = "█" * filled + "░" * (self._width - filled)
+                pct = int(round(ratio * 100))
+                return (
+                    f"{self._label:<22} [{bar}] "
+                    f"{cur_mb:4.1f}/{tot_mb:.1f} MB ({pct:3d}%)"
+                )
+            return f"{self._label:<22} {cur_mb:4.1f} MB"
+
+        if self._total is not None:
+            ratio = min(1.0, self._current / self._total)
+            filled = int(round(ratio * self._width))
+            bar = "█" * filled + "░" * (self._width - filled)
+            pct = int(round(ratio * 100))
+            digits = len(str(self._total))
+            mb_note = (
+                f"  {self._extra_bytes / 1_000_000:5.1f} MB"
+                if self._extra_bytes > 0
+                else ""
+            )
+            return (
+                f"{self._label:<22} [{bar}] "
+                f"{self._current:>{digits}d}/{self._total} {self._unit} "
+                f"({pct:3d}%){mb_note}"
+            )
+        return f"{self._label:<22} {self._current} {self._unit}"
+
+    def update(self, delta: int = 1, *, extra_bytes: int = 0) -> None:
+        """Advances the progress counter and redraws if on a TTY."""
+        self._current += delta
+        self._extra_bytes += extra_bytes
+        if not self._is_tty:
+            return
+        now = time.monotonic()
+        if (
+            self._total is None or self._current < self._total
+        ) and now - self._last_draw < 0.05:
+            return
+        self._last_draw = now
+        self._stream.write(f"\r{self._format_line()}")
+        self._stream.flush()
+
+    def finish(self) -> None:
+        """Writes the final completed line and newline."""
+        if not self._enabled or self._finished:
+            return
+        self._finished = True
+        prefix = "\r" if self._is_tty else ""
+        self._stream.write(f"{prefix}{self._format_line()}\n")
+        self._stream.flush()
+
+
+def _http_get(
+    url: str,
+    timeout: float = 60.0,
+    progress_label: str | None = None,
+    show_progress: bool = False,
+) -> tuple[bytes, dict[str, str]]:
     request = urllib.request.Request(
         url, headers={"User-Agent": DEFAULT_USER_AGENT}
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             headers = {k.lower(): v for k, v in response.headers.items()}
-            return response.read(), headers
+            if not show_progress or not progress_label:
+                return response.read(), headers
+
+            raw_len = headers.get("content-length")
+            total = int(raw_len) if raw_len and raw_len.isdigit() else None
+            bar = _ProgressBar(
+                progress_label, total=total, unit="B", enabled=True
+            )
+            chunks: list[bytes] = []
+            while True:
+                chunk = response.read(_CHUNK_SIZE)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                bar.update(len(chunk))
+            bar.finish()
+            return b"".join(chunks), headers
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise SourceDownloadError(f"Failed to download {url}: {exc}") from exc
 
@@ -539,24 +654,28 @@ def ensure_openalex_parquet(
             "OpenAlex manifest contained no Parquet URLs."
         )
 
-    if show_progress:
-        print(
-            f"Downloading OpenAlex sources snapshot ({remote_date}, "
-            f"{len(urls)} parts)...",
-            file=sys.stderr,
-        )
+    bar = _ProgressBar(
+        f"OpenAlex ({remote_date})",
+        total=len(urls),
+        unit="parts",
+        enabled=show_progress,
+    )
 
-    def _download_and_project(url: str) -> pl.DataFrame:
+    def _download_and_project(url: str) -> tuple[pl.DataFrame, int]:
         raw, _ = get_fn(url)
-        return _project_openalex_part(raw)
+        return _project_openalex_part(raw), len(raw)
 
     try:
         parts: list[pl.DataFrame] = []
         with concurrent.futures.ThreadPoolExecutor(
             max_workers=max(1, min(max_workers, len(urls)))
         ) as pool:
-            for part_df in pool.map(_download_and_project, urls):
+            futures = [pool.submit(_download_and_project, url) for url in urls]
+            for fut in concurrent.futures.as_completed(futures):
+                part_df, byte_count = fut.result()
                 parts.append(part_df)
+                bar.update(1, extra_bytes=byte_count)
+        bar.finish()
         combined = pl.concat(parts, how="vertical_relaxed")
         enriched = compute_openalex_quartiles(combined)
         _atomic_write_file(
@@ -756,14 +875,15 @@ def ensure_jufo_parquet(
                 ),
             )
 
-    if show_progress:
-        print(
-            "Downloading JUFO Publication Forum dataset (~4 MB)...",
-            file=sys.stderr,
-        )
-
     try:
-        zip_bytes, headers = get_fn(JUFO_BULK_URL)
+        if fetcher is None:
+            zip_bytes, headers = _http_get(
+                JUFO_BULK_URL,
+                progress_label="JUFO dataset",
+                show_progress=show_progress,
+            )
+        else:
+            zip_bytes, headers = get_fn(JUFO_BULK_URL)
         jufo_df = parse_jufo_zip_bytes(zip_bytes)
         _atomic_write_file(
             cache_path,
@@ -952,25 +1072,33 @@ def ensure_abbreviations_parquet(
                 path=cache_path, version=cached_version, source="cache"
             )
 
-    if show_progress:
-        print(
-            "Downloading NLM Medline + JabRef journal abbreviations...",
-            file=sys.stderr,
-        )
-
     medline_bytes: bytes | None = None
     jabref_bytes: bytes | None = None
     version_label = resolved_today.isoformat()
     errors: list[str] = []
 
     try:
-        medline_bytes, med_headers = get_fn(MEDLINE_JOURNALS_URL)
+        if fetcher is None:
+            medline_bytes, med_headers = _http_get(
+                MEDLINE_JOURNALS_URL,
+                progress_label="NLM Medline",
+                show_progress=show_progress,
+            )
+        else:
+            medline_bytes, med_headers = get_fn(MEDLINE_JOURNALS_URL)
         version_label = med_headers.get("last-modified") or version_label
     except SourceDownloadError as exc:
         errors.append(str(exc))
 
     try:
-        jabref_bytes, _ = get_fn(JABREF_ABBRV_URL)
+        if fetcher is None:
+            jabref_bytes, _ = _http_get(
+                JABREF_ABBRV_URL,
+                progress_label="JabRef abbreviations",
+                show_progress=show_progress,
+            )
+        else:
+            jabref_bytes, _ = get_fn(JABREF_ABBRV_URL)
     except SourceDownloadError as exc:
         errors.append(str(exc))
 

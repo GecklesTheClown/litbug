@@ -17,6 +17,7 @@ from litbug.openalex_jufo import (
     JABREF_ABBRV_URL,
     MEDLINE_JOURNALS_URL,
     OPENALEX_MANIFEST_URL,
+    _ProgressBar,
     compute_openalex_quartiles,
     ensure_abbreviations_parquet,
     ensure_jufo_parquet,
@@ -700,3 +701,32 @@ def test_best_subfield_quartile_picks_best_category() -> None:
     by_title = {r["oa_title"]: r for r in out.iter_rows(named=True)}
     assert by_title["Microbial Genomics"]["oa_quartile"] == "Q1"
     assert by_title["Microbial Genomics"]["oa_field"] == "Microbiology"
+
+
+def test_progress_bar_formats_parts_and_bytes() -> None:
+    class _FakeTTY(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    tty = _FakeTTY()
+    bar = _ProgressBar(
+        "OpenAlex (2026-10-14)", total=2, unit="parts", stream=tty, width=10
+    )
+    bar.update(1, extra_bytes=1_500_000)
+    bar.update(1, extra_bytes=1_500_000)
+    bar.finish()
+    output = tty.getvalue()
+    assert "OpenAlex (2026-10-14)" in output
+    assert "2/2 parts (100%)" in output
+    assert "3.0 MB" in output
+
+    non_tty = io.StringIO()
+    byte_bar = _ProgressBar(
+        "JUFO dataset", total=4_000_000, unit="B", stream=non_tty, width=10
+    )
+    byte_bar.update(2_000_000)
+    byte_bar.update(2_000_000)
+    byte_bar.finish()
+    line = non_tty.getvalue()
+    assert "\r" not in line
+    assert "4.0/ 4.0 MB (100%)" in line or "4.0/4.0 MB (100%)" in line
