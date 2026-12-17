@@ -10,6 +10,7 @@ import polars as pl
 from litbug.bib import BibEntry
 
 QUARTILE_RANK: dict[str, int] = {
+    "D1": 0,
     "Q1": 1,
     "Q2": 2,
     "Q3": 3,
@@ -25,6 +26,7 @@ _MATCH_SCHEMA: dict[str, pl.DataType] = {
     "scimago_type": pl.String,
     "publisher": pl.String,
     "country": pl.String,
+    "scimago_issns": pl.List(pl.String),
 }
 _MATCH_COLS: list[str] = list(_MATCH_SCHEMA)
 
@@ -112,7 +114,7 @@ def _norm_title_expr(col_name: str) -> pl.Expr:
 
 
 def _rank_scimago_rows(scimago_df: pl.DataFrame) -> pl.DataFrame:
-    """Adds helper sort keys and normalized titles to the SCImago DataFrame."""
+    """Adds helper sort keys, parsed ISSNs, and normalized titles to SCImago."""
     quartile_order = (
         pl.col("sjr_quartile")
         .replace_strict(QUARTILE_RANK, default=99, return_dtype=pl.Int32)
@@ -122,10 +124,23 @@ def _rank_scimago_rows(scimago_df: pl.DataFrame) -> pl.DataFrame:
         normalize_journal_name(val)
         for val in scimago_df.get_column("scimago_title").to_list()
     ]
+    issn_lists: list[list[str]] = []
+    for raw in scimago_df.get_column("scimago_issn_raw").to_list():
+        if not raw:
+            issn_lists.append([])
+            continue
+        tokens: list[str] = []
+        for part in str(raw).split(","):
+            cleaned = _ISSN_CLEAN_RE.sub("", part.upper())
+            if len(cleaned) == 8 and cleaned not in tokens:
+                tokens.append(cleaned)
+        issn_lists.append(tokens)
+
     return scimago_df.with_columns(
         [
             quartile_order,
             pl.Series("norm_title", norm_titles, dtype=pl.String),
+            pl.Series("scimago_issns", issn_lists, dtype=pl.List(pl.String)),
         ]
     ).sort(
         by=["_quartile_order", "sjr", "h_index"],
@@ -134,24 +149,21 @@ def _rank_scimago_rows(scimago_df: pl.DataFrame) -> pl.DataFrame:
     )
 
 
-def _build_issn_lookup(ranked_scimago: pl.DataFrame) -> pl.DataFrame:
-    """Explodes SCImago comma-separated ISSNs into a deduplicated lookup."""
-    issn_lists: list[list[str]] = []
-    for raw in ranked_scimago.get_column("scimago_issn_raw").to_list():
-        if not raw:
-            issn_lists.append([])
-            continue
-        tokens: list[str] = []
-        for part in str(raw).split(","):
-            cleaned = _ISSN_CLEAN_RE.sub("", part.upper())
-            if len(cleaned) == 8:
-                tokens.append(cleaned)
-        issn_lists.append(tokens)
+def _rank_jufo_rows(jufo_df: pl.DataFrame) -> pl.DataFrame:
+    """Sorts JUFO rows preferring serials over book publishers and high rank."""
+    return jufo_df.with_columns(
+        (pl.col("jufo_type") == "Kirjakustantaja").alias("_is_book_pub")
+    ).sort(
+        by=["_is_book_pub", "jufo_level", "norway_level"],
+        descending=[False, True, True],
+        nulls_last=True,
+    )
 
+
+def _build_issn_lookup(ranked_scimago: pl.DataFrame) -> pl.DataFrame:
+    """Explodes SCImago ISSNs into a deduplicated lookup table."""
     return (
-        ranked_scimago.with_columns(
-            pl.Series("match_issn", issn_lists, dtype=pl.List(pl.String))
-        )
+        ranked_scimago.with_columns(pl.col("scimago_issns").alias("match_issn"))
         .explode("match_issn")
         .filter(pl.col("match_issn").is_not_null())
         .unique(subset=["match_issn"], keep="first")
@@ -222,9 +234,16 @@ def _validate_min_quartile(min_quartile: str) -> int:
     if quartile_key not in QUARTILE_RANK:
         raise ValueError(
             f"Invalid min_quartile '{min_quartile}'. "
-            "Expected Q1, Q2, Q3, or Q4."
+            "Expected D1, Q1, Q2, Q3, or Q4."
         )
     return QUARTILE_RANK[quartile_key]
+
+
+def _validate_min_jufo_level(min_jufo_level: int | None) -> None:
+    if min_jufo_level is not None and min_jufo_level not in (1, 2, 3):
+        raise ValueError(
+            f"Invalid min_jufo_level '{min_jufo_level}'. Expected 1, 2, or 3."
+        )
 
 
 def _attach_abbreviations(
@@ -292,39 +311,51 @@ def match_entries(
     include_low_quality: bool = True,
     flag_preprints: bool = False,
     abbreviations_df: pl.DataFrame | None = None,
+    jufo_df: pl.DataFrame | None = None,
+    min_jufo_level: int | None = None,
 ) -> pl.DataFrame:
-    """Matches BibTeX entries against SCImago rankings using Polars.
+    """Matches BibTeX entries against SCImago (and optional JUFO) using Polars.
 
     Matching runs in priority order for non-preprint entries:
     1. Exact normalized 8-digit ISSN match.
     2. Exact normalized journal title match.
     3. Exact normalized journal title match after stripping trailing
        parenthetical qualifiers (e.g. ``Nature (London)``).
+    4. Medline/JabRef abbreviation ISSNs and expanded full titles.
+
+    When ``jufo_df`` is provided, non-preprint entries are also matched against
+    JUFO (bridging SCImago-resolved ISSNs when BibTeX lacks ISSNs). Any
+    non-preprint entry rated JUFO Level ``0`` is flagged ``Flagged (JUFO L0)``
+    with ``low_quality = 1``.
 
     Args:
         entries: Parsed BibTeX entries.
         scimago_df: Normalized SCImago DataFrame from
             ``load_scimago_dataframe``.
-        min_quartile: Highest quartile rank considered acceptable (``Q1``,
+        min_quartile: Highest tier considered acceptable (``D1``, ``Q1``,
             ``Q2``, ``Q3``, or ``Q4``). Any non-preprint entry worse than this
-            quartile or unranked is flagged ``low_quality = 1``. Defaults to
-            ``Q1`` (anything greater than Q1 is flagged low-quality).
+            tier or unranked is flagged ``low_quality = 1``. Defaults to ``Q1``.
         include_low_quality: Whether to include the binary ``low_quality``
             column in the output DataFrame.
         flag_preprints: If True, preprints are also flagged ``low_quality = 1``.
             By default preprints are excluded (``low_quality = 0``).
         abbreviations_df: Optional NLM Medline + JabRef abbreviation lookup
             DataFrame from ``ensure_abbreviations_parquet``.
+        jufo_df: Optional cached JUFO Parquet DataFrame for combined
+            SCImago + JUFO matching and Level 0 flagging.
+        min_jufo_level: Optional minimum JUFO level (1, 2, or 3) enforced when
+            ``jufo_df`` is provided.
 
     Returns:
         A Polars DataFrame containing bibliography metadata, SCImago metrics,
-        match provenance, status, preprint indicators, and optional binary
-        ``low_quality`` flag (0 or 1).
+        optional JUFO/Norway levels, match provenance, status, preprint
+        indicators, and optional binary ``low_quality`` flag (0 or 1).
 
     Raises:
-        ValueError: If ``min_quartile`` is not one of Q1..Q4.
+        ValueError: If ``min_quartile`` or ``min_jufo_level`` is invalid.
     """
     max_allowed_rank = _validate_min_quartile(min_quartile)
+    _validate_min_jufo_level(min_jufo_level)
 
     bib_df = _entries_to_dataframe(entries)
     ranked_scimago = _rank_scimago_rows(scimago_df)
@@ -478,18 +509,66 @@ def match_entries(
         else pl.DataFrame(schema=empty_match_schema)
     )
 
-    merged = bib_df.join(all_matches, on="row_id", how="left").sort("row_id")
-
-    status_expr = (
-        pl.when(pl.col("is_preprint") == 1)
-        .then(pl.lit("Preprint"))
-        .when(pl.col("sjr_quartile").is_not_null())
-        .then(pl.lit("Ranked"))
-        .when(pl.col("scimago_title").is_not_null())
-        .then(pl.lit("Unranked"))
-        .otherwise(pl.lit("Not Found"))
-        .alias("status")
+    merged = bib_df.join(
+        all_matches.drop("scimago_issns"), on="row_id", how="left"
     )
+    has_jufo = jufo_df is not None
+    if jufo_df is not None:
+        jufo_candidates = non_preprints.join(
+            all_matches.select(["row_id", "scimago_issns"]),
+            on="row_id",
+            how="left",
+        )
+        ranked_jufo = _rank_jufo_rows(jufo_df)
+        jufo_matches = _match_against_source(
+            candidates=jufo_candidates,
+            ranked_source=ranked_jufo,
+            issn_col="jufo_issns",
+            title_col="jufo_name",
+            alt_titles_col="jufo_alt_titles",
+            match_schema=_JUFO_MATCH_SCHEMA,
+            method_col="jufo_match_method",
+            extra_issn_col="scimago_issns",
+            extra_issn_method="scimago_issn",
+        )
+        merged = merged.join(jufo_matches, on="row_id", how="left")
+        merged = merged.with_columns(
+            [
+                pl.coalesce(
+                    [pl.col("publisher"), pl.col("jufo_publisher")]
+                ).alias("publisher"),
+                pl.coalesce([pl.col("country"), pl.col("jufo_country")]).alias(
+                    "country"
+                ),
+            ]
+        )
+
+    merged = merged.sort("row_id")
+
+    if has_jufo:
+        status_expr = (
+            pl.when(pl.col("is_preprint") == 1)
+            .then(pl.lit("Preprint"))
+            .when(pl.col("jufo_level") == 0)
+            .then(pl.lit("Flagged (JUFO L0)"))
+            .when(pl.col("sjr_quartile").is_not_null())
+            .then(pl.lit("Ranked"))
+            .when(pl.col("scimago_title").is_not_null())
+            .then(pl.lit("Unranked"))
+            .otherwise(pl.lit("Not Found"))
+            .alias("status")
+        )
+    else:
+        status_expr = (
+            pl.when(pl.col("is_preprint") == 1)
+            .then(pl.lit("Preprint"))
+            .when(pl.col("sjr_quartile").is_not_null())
+            .then(pl.lit("Ranked"))
+            .when(pl.col("scimago_title").is_not_null())
+            .then(pl.lit("Unranked"))
+            .otherwise(pl.lit("Not Found"))
+            .alias("status")
+        )
 
     match_method_expr = (
         pl.when(pl.col("is_preprint") == 1)
@@ -503,18 +582,47 @@ def match_entries(
     quartile_num_expr = pl.col("sjr_quartile").replace_strict(
         QUARTILE_RANK, default=99, return_dtype=pl.Int32
     )
+    passes_quartile = quartile_num_expr <= max_allowed_rank
 
     preprint_low_val = 1 if flag_preprints else 0
-    low_quality_expr = (
-        pl.when(pl.col("is_preprint") == 1)
-        .then(pl.lit(preprint_low_val, dtype=pl.Int8))
-        .when(quartile_num_expr <= max_allowed_rank)
-        .then(pl.lit(0, dtype=pl.Int8))
-        .otherwise(pl.lit(1, dtype=pl.Int8))
-        .alias("low_quality")
-    )
-
-    result = merged.with_columns([status_expr, match_method_expr])
+    if has_jufo:
+        passes_jufo = (
+            pl.col("jufo_level").is_not_null()
+            & (pl.col("jufo_level") >= min_jufo_level)
+            if min_jufo_level is not None
+            else pl.lit(True)
+        )
+        low_quality_expr = (
+            pl.when(pl.col("is_preprint") == 1)
+            .then(pl.lit(preprint_low_val, dtype=pl.Int8))
+            .when(pl.col("jufo_level") == 0)
+            .then(pl.lit(1, dtype=pl.Int8))
+            .when(passes_quartile & passes_jufo)
+            .then(pl.lit(0, dtype=pl.Int8))
+            .otherwise(pl.lit(1, dtype=pl.Int8))
+            .alias("low_quality")
+        )
+        jufo_method_expr = (
+            pl.when(pl.col("is_preprint") == 1)
+            .then(pl.lit("preprint"))
+            .when(pl.col("jufo_match_method").is_not_null())
+            .then(pl.col("jufo_match_method"))
+            .otherwise(pl.lit("none"))
+            .alias("jufo_match_method")
+        )
+        result = merged.with_columns(
+            [status_expr, match_method_expr, jufo_method_expr]
+        )
+    else:
+        low_quality_expr = (
+            pl.when(pl.col("is_preprint") == 1)
+            .then(pl.lit(preprint_low_val, dtype=pl.Int8))
+            .when(passes_quartile)
+            .then(pl.lit(0, dtype=pl.Int8))
+            .otherwise(pl.lit(1, dtype=pl.Int8))
+            .alias("low_quality")
+        )
+        result = merged.with_columns([status_expr, match_method_expr])
 
     output_columns = [
         "cite_key",
@@ -540,12 +648,20 @@ def match_entries(
         "doi",
         "url",
     ]
+    if has_jufo:
+        q_idx = output_columns.index("sjr_quartile") + 1
+        output_columns[q_idx:q_idx] = [
+            "jufo_name",
+            "jufo_level",
+            "norway_level",
+        ]
+        m_idx = output_columns.index("match_method") + 1
+        output_columns.insert(m_idx, "jufo_match_method")
 
     if include_low_quality:
         result = result.with_columns(low_quality_expr)
-        output_columns.insert(
-            output_columns.index("sjr_quartile") + 1, "low_quality"
-        )
+        anchor = "jufo_level" if has_jufo else "sjr_quartile"
+        output_columns.insert(output_columns.index(anchor) + 1, "low_quality")
 
     return result.select(output_columns)
 
@@ -559,6 +675,7 @@ def _match_against_source(
     match_schema: dict[str, pl.DataType],
     method_col: str,
     extra_issn_col: str | None = None,
+    extra_issn_method: str = "openalex_issn",
 ) -> pl.DataFrame:
     """Runs multi-pass Polars matching (ISSN -> title -> no-parens -> alt)."""
     match_cols = list(match_schema)
@@ -623,7 +740,7 @@ def _match_against_source(
                 how="inner",
             )
             .unique(subset=["row_id"], keep="first")
-            .with_columns(pl.lit("openalex_issn").alias(method_col))
+            .with_columns(pl.lit(extra_issn_method).alias(method_col))
             .select(["row_id", *match_cols, method_col])
         )
         if bridge_matches.height > 0:
@@ -764,15 +881,21 @@ def match_entries_openalex_jufo(
     and alternate titles/abbreviations), then matches against JUFO using
     BibTeX ISSNs, OpenAlex-resolved ISSNs, and title fallbacks.
 
-    Any non-preprint entry explicitly rated JUFO Level ``0`` is flagged
-    ``low_quality = 1`` regardless of citation counts.
+    Computes ``effective_tier`` by corroborating OpenAlex's citation-based
+    ``oa_quartile`` with JUFO and Norwegian expert-panel levels:
+    - ``jufo_level == 0``: never promoted (``Flagged (JUFO L0)``,
+      ``low_quality = 1``).
+    - ``jufo_level == 3``: promoted to ``D1``.
+    - ``jufo_level == 2`` or ``norway_level == 2``: promoted to at least ``Q1``
+      (preserving ``D1`` if already ``D1``).
+    - Otherwise: uses ``oa_quartile``.
 
     Args:
         entries: Parsed BibTeX entries.
         openalex_df: Cached OpenAlex Parquet DataFrame.
         jufo_df: Cached JUFO Parquet DataFrame.
-        min_quartile: Highest OpenAlex quartile considered acceptable
-            (``Q1``..``Q4``, default ``Q1``).
+        min_quartile: Highest effective tier considered acceptable
+            (``D1``, ``Q1``..``Q4``, default ``Q1``).
         min_jufo_level: Optional minimum JUFO level (1, 2, or 3). Entries
             below this level or unrated in JUFO are flagged ``low_quality = 1``.
         include_low_quality: Include the binary ``low_quality`` column (0/1).
@@ -782,16 +905,14 @@ def match_entries_openalex_jufo(
 
     Returns:
         Polars DataFrame combining bibliography metadata, OpenAlex metrics and
-        quartiles, JUFO/Norway levels, status, and optional ``low_quality``.
+        quartiles, ``effective_tier``, JUFO/Norway levels, status, and optional
+        ``low_quality``.
 
     Raises:
         ValueError: If ``min_quartile`` or ``min_jufo_level`` is invalid.
     """
     max_allowed_rank = _validate_min_quartile(min_quartile)
-    if min_jufo_level is not None and min_jufo_level not in (1, 2, 3):
-        raise ValueError(
-            f"Invalid min_jufo_level '{min_jufo_level}'. Expected 1, 2, or 3."
-        )
+    _validate_min_jufo_level(min_jufo_level)
 
     bib_df = _entries_to_dataframe(entries)
     non_preprints = _attach_abbreviations(
@@ -823,13 +944,7 @@ def match_entries_openalex_jufo(
     jufo_candidates = non_preprints.join(
         oa_matches.select(["row_id", "oa_issns"]), on="row_id", how="left"
     )
-    ranked_jufo = jufo_df.with_columns(
-        (pl.col("jufo_type") == "Kirjakustantaja").alias("_is_book_pub")
-    ).sort(
-        by=["_is_book_pub", "jufo_level", "norway_level"],
-        descending=[False, True, True],
-        nulls_last=True,
-    )
+    ranked_jufo = _rank_jufo_rows(jufo_df)
     jufo_matches = _match_against_source(
         candidates=jufo_candidates,
         ranked_source=ranked_jufo,
@@ -839,6 +954,7 @@ def match_entries_openalex_jufo(
         match_schema=_JUFO_MATCH_SCHEMA,
         method_col="jufo_match_method",
         extra_issn_col="oa_issns",
+        extra_issn_method="openalex_issn",
     )
 
     merged = (
@@ -878,13 +994,35 @@ def match_entries_openalex_jufo(
         ]
     )
 
+    is_panel_leading = (pl.col("jufo_level") == 2).fill_null(False) | (
+        pl.col("norway_level") == 2
+    ).fill_null(False)
+    effective_tier_expr = (
+        pl.when(pl.col("is_preprint") == 1)
+        .then(pl.lit(None, dtype=pl.String))
+        .when(pl.col("jufo_level") == 0)
+        .then(pl.col("oa_quartile"))
+        .when(pl.col("jufo_level") == 3)
+        .then(pl.lit("D1"))
+        .when(is_panel_leading)
+        .then(
+            pl.when(pl.col("oa_quartile") == "D1")
+            .then(pl.lit("D1"))
+            .otherwise(pl.lit("Q1"))
+        )
+        .otherwise(pl.col("oa_quartile"))
+        .alias("effective_tier")
+    )
+    merged = merged.with_columns(effective_tier_expr)
+
     status_expr = (
         pl.when(pl.col("is_preprint") == 1)
         .then(pl.lit("Preprint"))
         .when(pl.col("jufo_level") == 0)
         .then(pl.lit("Flagged (JUFO L0)"))
         .when(
-            pl.col("oa_quartile").is_not_null()
+            pl.col("effective_tier").is_not_null()
+            | pl.col("oa_quartile").is_not_null()
             | pl.col("jufo_level").is_not_null()
         )
         .then(pl.lit("Ranked"))
@@ -913,7 +1051,7 @@ def match_entries_openalex_jufo(
         .alias("jufo_match_method")
     )
 
-    quartile_num_expr = pl.col("oa_quartile").replace_strict(
+    quartile_num_expr = pl.col("effective_tier").replace_strict(
         QUARTILE_RANK, default=99, return_dtype=pl.Int32
     )
     passes_quartile = quartile_num_expr <= max_allowed_rank
@@ -956,6 +1094,7 @@ def match_entries_openalex_jufo(
         "oa_field",
         "two_yr_impact",
         "oa_quartile",
+        "effective_tier",
         "jufo_name",
         "jufo_level",
         "norway_level",

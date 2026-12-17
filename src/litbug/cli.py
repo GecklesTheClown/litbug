@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import pathlib
 import sys
+import webbrowser
 from collections.abc import Sequence
 
 import polars as pl
@@ -27,11 +28,17 @@ from litbug.report import (
     write_html_report,
 )
 from litbug.scimago import (
+    SCIMAGO_PAGE_URL,
     ScimagoDownloadError,
     ensure_scimago_csv,
+    find_latest_cached,
+    find_scimago_in_downloads,
+    get_default_cache_dir,
     import_scimago_csv,
     load_scimago_dataframe,
     resolve_local_scimago_csv,
+    snapshot_scimago_downloads,
+    wait_for_scimago_download,
 )
 
 
@@ -39,11 +46,13 @@ def _build_check_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="litbug",
         description=(
-            "Check a BibTeX (.bib) file against OpenAlex + JUFO journal "
-            "rankings (auto-downloaded, zero setup) or an optional SCImago "
-            "CSV, and generate CSV + HTML reports.\n\n"
+            "Check a BibTeX (.bib) file against SCImago + JUFO (when a "
+            "SCImago CSV is cached or supplied) or OpenAlex + JUFO journal "
+            "rankings (zero setup), and generate CSV + HTML reports.\n\n"
             "Subcommands:\n"
             "  litbug <file.bib>       Analyze a BibTeX file (default)\n"
+            "  litbug scimago          Open SCImago & auto-import downloaded "
+            "CSV\n"
             "  litbug update           Download/refresh cached ranking data\n"
             "  litbug import <csv>     Import a local SCImago CSV into cache"
         ),
@@ -78,17 +87,19 @@ def _build_check_parser() -> argparse.ArgumentParser:
         choices=["openalex-jufo", "scimago"],
         default=None,
         help=(
-            "Ranking backend to use (default: openalex-jufo; automatically "
-            "switches to scimago when --scimago-csv or --year is set)."
+            "Ranking backend to use (default: auto-uses SCImago + JUFO when "
+            "--scimago-csv, --year, or a cached SCImago CSV is present; "
+            "otherwise OpenAlex + JUFO)."
         ),
     )
     parser.add_argument(
         "--min-quartile",
-        choices=["Q1", "Q2", "Q3", "Q4"],
+        choices=["D1", "Q1", "Q2", "Q3", "Q4"],
         default="Q1",
         help=(
-            "Minimum acceptable journal quartile. Entries worse than this "
-            "quartile or unranked are marked low_quality=1 (default: Q1)."
+            "Minimum acceptable journal tier (D1=top 10%%, Q1..Q4). Entries "
+            "worse than this tier or unranked are marked low_quality=1 "
+            "(default: Q1)."
         ),
     )
     parser.add_argument(
@@ -97,8 +108,8 @@ def _build_check_parser() -> argparse.ArgumentParser:
         choices=[1, 2, 3],
         default=None,
         help=(
-            "Optional minimum JUFO level (1=Basic, 2=Leading, 3=Top) in "
-            "OpenAlex+JUFO mode. JUFO Level 0 is always flagged low_quality=1."
+            "Optional minimum JUFO level (1=Basic, 2=Leading, 3=Top). "
+            "JUFO Level 0 is always flagged low_quality=1."
         ),
     )
     parser.add_argument(
@@ -254,6 +265,168 @@ def _run_update(args: Sequence[str]) -> int:
     return 0
 
 
+def _build_scimago_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="litbug scimago",
+        description=(
+            "Open SCImago in your desktop browser and automatically import "
+            "the downloaded SCImago CSV into the litbug cache."
+        ),
+    )
+    parser.add_argument(
+        "--year",
+        type=int,
+        default=None,
+        help="Optional SCImago ranking year (opens ?year=YYYY and pins year).",
+    )
+    parser.add_argument(
+        "--downloads-dir",
+        type=pathlib.Path,
+        default=pathlib.Path.home() / "Downloads",
+        help=(
+            "Directory to scan/watch for downloaded CSVs "
+            "(default: ~/Downloads)."
+        ),
+    )
+    parser.add_argument(
+        "--from-downloads",
+        action="store_true",
+        help=(
+            "Immediately import the newest valid SCImago CSV already in "
+            "--downloads-dir without opening a browser."
+        ),
+    )
+    parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help=(
+            "Do not open a browser; import the newest valid SCImago CSV "
+            "already in --downloads-dir."
+        ),
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=180.0,
+        help="Seconds to wait for the browser download (default: 180).",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        type=pathlib.Path,
+        default=None,
+        help="Override the local cache directory.",
+    )
+    return parser
+
+
+def _format_display_dir(path: pathlib.Path) -> str:
+    """Shortens paths under the user's home directory to ``~/...``."""
+    try:
+        rel = path.resolve().relative_to(pathlib.Path.home().resolve())
+        return f"~/{rel}" if str(rel) != "." else "~"
+    except ValueError:
+        return str(path)
+
+
+def _run_scimago(
+    args: Sequence[str],
+    *,
+    poll_interval: float = 0.5,
+) -> int:
+    parsed = _build_scimago_parser().parse_args(args)
+    downloads_dir = parsed.downloads_dir
+    display_dir = _format_display_dir(downloads_dir)
+
+    if parsed.from_downloads or parsed.no_browser:
+        csv_path = find_scimago_in_downloads(downloads_dir)
+        if csv_path is None:
+            raise FileNotFoundError(
+                f"No valid SCImago CSV (*scimago*.csv) found in "
+                f"{downloads_dir}. Download one from {SCIMAGO_PAGE_URL} or "
+                "run 'litbug import <path>'."
+            )
+        print(
+            f"Detected download: {csv_path.name} — validating and importing..."
+        )
+    else:
+        existing = snapshot_scimago_downloads(downloads_dir)
+        url = (
+            f"{SCIMAGO_PAGE_URL}?year={parsed.year}"
+            if parsed.year is not None
+            else SCIMAGO_PAGE_URL
+        )
+        if webbrowser.open(url):
+            print(f"Opening {url} in your browser...")
+        else:
+            print(
+                f"Could not open browser automatically; please open {url} "
+                "manually."
+            )
+        print(
+            'Click "Download data" on SCImago '
+            "(choose the latest year if needed)."
+        )
+
+        is_tty = bool(hasattr(sys.stderr, "isatty") and sys.stderr.isatty())
+        timeout_sec = int(parsed.timeout)
+
+        def _render_wait(elapsed: float) -> None:
+            line = (
+                f"\rWaiting for user download in {display_dir}... "
+                f"{int(elapsed)}s / {timeout_sec}s (Ctrl+C to cancel)"
+            )
+            sys.stderr.write(line)
+            sys.stderr.flush()
+
+        if not is_tty:
+            print(f"Waiting for user download in {display_dir}...")
+
+        try:
+            csv_path = wait_for_scimago_download(
+                downloads_dir=downloads_dir,
+                existing_mtimes=existing,
+                timeout=parsed.timeout,
+                poll_interval=poll_interval,
+                on_tick=_render_wait if is_tty else None,
+            )
+        except KeyboardInterrupt:
+            if is_tty:
+                sys.stderr.write("\n")
+            print(
+                "SCImago download cancelled — falling back to OpenAlex + JUFO.",
+                file=sys.stderr,
+            )
+            return 1
+        except TimeoutError:
+            if is_tty:
+                sys.stderr.write("\n")
+            print(
+                f"No SCImago CSV was downloaded within {timeout_sec}s — "
+                "falling back to OpenAlex + JUFO (or import manually later "
+                "with 'litbug import <file>').",
+                file=sys.stderr,
+            )
+            return 1
+
+        if is_tty:
+            sys.stderr.write("\n")
+        print(
+            f"Detected download: {csv_path.name} — validating and importing..."
+        )
+
+    dataset = import_scimago_csv(
+        source_path=csv_path,
+        cache_dir=parsed.cache_dir,
+        year=parsed.year,
+    )
+    print(f"Imported SCImago {dataset.year} CSV into cache: {dataset.path}")
+    print(
+        "Future 'litbug <file.bib>' runs will automatically use "
+        f"SCImago {dataset.year} + JUFO + Crossref."
+    )
+    return 0
+
+
 def _run_import(args: Sequence[str]) -> int:
     parsed = _build_import_parser().parse_args(args)
     dataset = import_scimago_csv(
@@ -265,13 +438,39 @@ def _run_import(args: Sequence[str]) -> int:
     return 0
 
 
+def _load_optional_jufo(
+    cache_dir: pathlib.Path | None,
+    *,
+    force_update: bool,
+    offline: bool,
+) -> pl.DataFrame | None:
+    """Loads JUFO Parquet non-fatally for SCImago + JUFO mode."""
+    try:
+        jufo_source = ensure_jufo_parquet(
+            cache_dir=cache_dir,
+            force_update=force_update,
+            offline=offline,
+        )
+        if jufo_source.warning:
+            print(f"Warning: {jufo_source.warning}", file=sys.stderr)
+        return pl.read_parquet(jufo_source.path)
+    except (SourceDownloadError, OSError):
+        return None
+
+
 def _run_check(args: Sequence[str]) -> int:
     parsed = _build_check_parser().parse_args(args)
-    use_scimago = (
-        parsed.source == "scimago"
-        or parsed.scimago_csv is not None
-        or parsed.year is not None
-    )
+    resolved_cache = parsed.cache_dir or get_default_cache_dir()
+    if parsed.source == "scimago":
+        use_scimago = True
+    elif parsed.source == "openalex-jufo":
+        use_scimago = False
+    else:
+        use_scimago = (
+            parsed.scimago_csv is not None
+            or parsed.year is not None
+            or find_latest_cached(resolved_cache) is not None
+        )
 
     parse_result = parse_bib_file(parsed.bib_file)
     if parse_result.failed_lines:
@@ -325,8 +524,16 @@ def _run_check(args: Sequence[str]) -> int:
         if dataset.warning:
             print(f"Warning: {dataset.warning}", file=sys.stderr)
 
+        jufo_df = _load_optional_jufo(
+            cache_dir=parsed.cache_dir,
+            force_update=parsed.force_update,
+            offline=parsed.offline or parsed.scimago_csv is not None,
+        )
         scimago_year = dataset.year
-        dataset_label = f"SCImago {dataset.year or 'local'} ({dataset.source})"
+        base_label = f"SCImago {dataset.year or 'local'} ({dataset.source})"
+        dataset_label = (
+            f"{base_label} + JUFO" if jufo_df is not None else base_label
+        )
         scimago_df = load_scimago_dataframe(dataset.path)
         results_df = match_entries(
             entries=entries,
@@ -335,6 +542,8 @@ def _run_check(args: Sequence[str]) -> int:
             include_low_quality=include_low_quality,
             flag_preprints=parsed.flag_preprints,
             abbreviations_df=abbreviations_df,
+            jufo_df=jufo_df,
+            min_jufo_level=parsed.min_jufo_level,
         )
     else:
         oa_source = ensure_openalex_parquet(
@@ -385,21 +594,23 @@ def _run_check(args: Sequence[str]) -> int:
     )
 
     print(f"litbug analyzed {summary['total']} entries using {dataset_label}")
-    if use_scimago:
+    if "jufo_level" in results_df.columns:
         print(
-            f"  Q1: {summary['Q1']} | Q2: {summary['Q2']} | "
-            f"Q3: {summary['Q3']} | Q4: {summary['Q4']} | "
+            f"  D1: {summary['D1']} | Q1: {summary['Q1']} | "
+            f"Q2: {summary['Q2']} | Q3: {summary['Q3']} | "
+            f"Q4: {summary['Q4']} | Q1/D1: {summary['q1_d1_pct']:.1f}% | "
+            f"JUFO L2/L3: {summary['jufo_top']} | "
+            f"JUFO L0: {summary['jufo_flagged']} | "
             f"Preprints: {summary['preprints']} | "
-            f"Unranked: {summary['unranked']} | "
             f"Not Found: {summary['not_found']}"
         )
     else:
         print(
-            f"  Q1: {summary['Q1']} | Q2: {summary['Q2']} | "
-            f"Q3: {summary['Q3']} | Q4: {summary['Q4']} | "
-            f"JUFO L2/L3: {summary['jufo_top']} | "
-            f"JUFO L0: {summary['jufo_flagged']} | "
+            f"  D1: {summary['D1']} | Q1: {summary['Q1']} | "
+            f"Q2: {summary['Q2']} | Q3: {summary['Q3']} | "
+            f"Q4: {summary['Q4']} | Q1/D1: {summary['q1_d1_pct']:.1f}% | "
             f"Preprints: {summary['preprints']} | "
+            f"Unranked: {summary['unranked']} | "
             f"Not Found: {summary['not_found']}"
         )
     if include_low_quality:
@@ -414,6 +625,11 @@ def _run_check(args: Sequence[str]) -> int:
         )
     print(f"  CSV report:  {csv_out}")
     print(f"  HTML report: {html_out}")
+    if not use_scimago and parsed.source is None:
+        print(
+            "  Tip: Using OpenAlex + JUFO. Run 'litbug scimago' once a year "
+            "for official SCImago quartiles."
+        )
     return 0
 
 
@@ -432,6 +648,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_update(args[1:])
         if args and args[0] == "import":
             return _run_import(args[1:])
+        if args and args[0] == "scimago":
+            return _run_scimago(args[1:])
         return _run_check(args)
     except (
         OSError,

@@ -38,7 +38,7 @@ JABREF_ABBRV_URL = (
 )
 
 OPENALEX_CACHE_FILE = "openalex_sources.parquet"
-OPENALEX_SCHEMA_VERSION = "5"
+OPENALEX_SCHEMA_VERSION = "6"
 JUFO_CACHE_FILE = "jufo_channels.parquet"
 ABBREVIATIONS_CACHE_FILE = "journal_abbreviations.parquet"
 SOURCES_META_FILE = "sources_metadata.json"
@@ -370,14 +370,15 @@ def _project_openalex_part(raw_parquet: bytes) -> pl.DataFrame:
 
 
 def compute_openalex_quartiles(sources_df: pl.DataFrame) -> pl.DataFrame:
-    """Computes best Q1–Q4 quartile across OpenAlex's 252 ASJC subfields.
+    """Computes best D1/Q1–Q4 tier across OpenAlex's 252 ASJC subfields.
 
-    Mirrors SCImago's ``SJR Best Quartile`` methodology: each active journal,
-    book series, or conference (``works_count >= 20`` and positive
-    ``two_yr_impact``) is evaluated across its top 3 subfields by article
-    count. Subfield Q1/Q2/Q3 thresholds are anchored to CWTS ``is_core``
-    venues (matching Scopus's ~25k–30k core journal universe) so low-visibility
-    bulletins do not inflate quartiles, falling back to all eligible venues for
+    Mirrors SCImago's ``SJR Best Quartile`` methodology with first-class top
+    10% (``D1``) detection: each active journal, book series, or conference
+    (``works_count >= 20`` and positive ``two_yr_impact``) is evaluated across
+    its top 3 subfields by article count. Subfield D1/Q1/Q2/Q3 thresholds
+    (90th/75th/50th/25th percentiles) are anchored to CWTS ``is_core`` venues
+    (matching Scopus's ~25k–30k core journal universe) so low-visibility
+    bulletins do not inflate tiers, falling back to all eligible venues for
     tiny subfields with fewer than 4 core journals.
 
     Args:
@@ -460,6 +461,9 @@ def compute_openalex_quartiles(sources_df: pl.DataFrame) -> pl.DataFrame:
         [
             pl.len().alias("_core_n"),
             pl.col("two_yr_impact")
+            .quantile(0.90, interpolation="linear")
+            .alias("_c_d1"),
+            pl.col("two_yr_impact")
             .quantile(0.75, interpolation="linear")
             .alias("_c_q1"),
             pl.col("two_yr_impact")
@@ -472,6 +476,9 @@ def compute_openalex_quartiles(sources_df: pl.DataFrame) -> pl.DataFrame:
     )
     all_cuts = eligible_pairs.group_by("oa_subfields").agg(
         [
+            pl.col("two_yr_impact")
+            .quantile(0.90, interpolation="linear")
+            .alias("_a_d1"),
             pl.col("two_yr_impact")
             .quantile(0.75, interpolation="linear")
             .alias("_a_q1"),
@@ -492,6 +499,10 @@ def compute_openalex_quartiles(sources_df: pl.DataFrame) -> pl.DataFrame:
         [
             "oa_subfields",
             pl.when(pl.col("_core_n").fill_null(0) >= 4)
+            .then(pl.col("_c_d1"))
+            .otherwise(pl.col("_a_d1"))
+            .alias("_d1_cut"),
+            pl.when(pl.col("_core_n").fill_null(0) >= 4)
             .then(pl.col("_c_q1"))
             .otherwise(pl.col("_a_q1"))
             .alias("_q1_cut"),
@@ -508,7 +519,9 @@ def compute_openalex_quartiles(sources_df: pl.DataFrame) -> pl.DataFrame:
 
     scored = eligible_pairs.join(cutoffs, on="oa_subfields", how="left")
     q_rank_expr = (
-        pl.when(pl.col("two_yr_impact") >= pl.col("_q1_cut"))
+        pl.when(pl.col("two_yr_impact") >= pl.col("_d1_cut"))
+        .then(pl.lit(0, dtype=pl.Int8))
+        .when(pl.col("two_yr_impact") >= pl.col("_q1_cut"))
         .then(pl.lit(1, dtype=pl.Int8))
         .when(pl.col("two_yr_impact") >= pl.col("_q2_cut"))
         .then(pl.lit(2, dtype=pl.Int8))
@@ -524,7 +537,7 @@ def compute_openalex_quartiles(sources_df: pl.DataFrame) -> pl.DataFrame:
         .with_columns(
             pl.col("_q_num")
             .replace_strict(
-                {1: "Q1", 2: "Q2", 3: "Q3", 4: "Q4"},
+                {0: "D1", 1: "Q1", 2: "Q2", 3: "Q3", 4: "Q4"},
                 return_dtype=pl.String,
             )
             .alias("oa_quartile")

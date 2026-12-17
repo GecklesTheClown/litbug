@@ -10,12 +10,14 @@ import os
 import pathlib
 import re
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
 
 import polars as pl
 
+SCIMAGO_PAGE_URL = "https://www.scimagojr.com/journalrank.php"
 SCIMAGO_URL_TEMPLATE = (
     "https://www.scimagojr.com/journalrank.php?year={year}&out=xls"
 )
@@ -23,6 +25,7 @@ DEFAULT_USER_AGENT = "litbug/0.1.0"
 LOOKBACK_YEARS = 3
 METADATA_FILENAME = "metadata.json"
 
+_PARTIAL_DOWNLOAD_SUFFIXES = (".crdownload", ".part", ".tmp")
 _YEAR_HEADER_RE = re.compile(r"Total Docs\.\s*\((\d{4})\)")
 _YEAR_FILENAME_RE = re.compile(r"(19\d{2}|20\d{2})")
 
@@ -337,6 +340,140 @@ def import_scimago_csv(
     )
 
 
+def _iter_scimago_candidates(
+    downloads_dir: pathlib.Path,
+) -> list[pathlib.Path]:
+    """Lists ``*scimago*.csv`` files in ``downloads_dir``, newest first."""
+    if not downloads_dir.exists() or not downloads_dir.is_dir():
+        return []
+
+    candidates: list[tuple[float, pathlib.Path]] = []
+    for path in downloads_dir.iterdir():
+        lower_name = path.name.lower()
+        if lower_name.endswith(_PARTIAL_DOWNLOAD_SUFFIXES):
+            continue
+        if "scimago" not in lower_name or not lower_name.endswith(".csv"):
+            continue
+        try:
+            if not path.is_file():
+                continue
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        candidates.append((mtime, path))
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return [path for _, path in candidates]
+
+
+def _is_valid_scimago_file(path: pathlib.Path) -> bool:
+    """Checks whether ``path`` has a valid SCImago CSV header."""
+    try:
+        with path.open("rb") as handle:
+            header_bytes = handle.readline()
+    except OSError:
+        return False
+    is_valid, _, _ = validate_scimago_csv(header_bytes)
+    return is_valid
+
+
+def snapshot_scimago_downloads(
+    downloads_dir: pathlib.Path,
+) -> dict[pathlib.Path, float]:
+    """Captures modification times of existing SCImago CSVs in a directory.
+
+    Args:
+        downloads_dir: Directory to snapshot (typically ``~/Downloads``).
+
+    Returns:
+        Mapping of existing candidate CSV paths to their ``st_mtime`` values.
+    """
+    snapshot: dict[pathlib.Path, float] = {}
+    for path in _iter_scimago_candidates(downloads_dir):
+        try:
+            snapshot[path] = path.stat().st_mtime
+        except OSError:
+            continue
+    return snapshot
+
+
+def find_scimago_in_downloads(
+    downloads_dir: pathlib.Path,
+) -> pathlib.Path | None:
+    """Finds the newest valid SCImago CSV file in ``downloads_dir``.
+
+    Skips partial browser downloads (``.crdownload``, ``.part``, ``.tmp``) and
+    validates each candidate's header with ``validate_scimago_csv``.
+
+    Args:
+        downloads_dir: Directory to scan for downloaded SCImago CSVs.
+
+    Returns:
+        Path to the newest valid SCImago CSV, or None if none was found.
+    """
+    for path in _iter_scimago_candidates(downloads_dir):
+        if _is_valid_scimago_file(path):
+            return path
+    return None
+
+
+def wait_for_scimago_download(
+    downloads_dir: pathlib.Path,
+    existing_mtimes: dict[pathlib.Path, float],
+    timeout: float = 180.0,
+    poll_interval: float = 0.5,
+    on_tick: Callable[[float], None] | None = None,
+) -> pathlib.Path:
+    """Polls ``downloads_dir`` until a new or updated valid SCImago CSV arrives.
+
+    Waits until a candidate file is non-empty, passes ``validate_scimago_csv``,
+    and its file size remains unchanged across two consecutive poll intervals.
+
+    Args:
+        downloads_dir: Directory to watch for browser downloads.
+        existing_mtimes: Baseline snapshot from ``snapshot_scimago_downloads``.
+        timeout: Maximum seconds to wait before raising ``TimeoutError``.
+        poll_interval: Seconds to sleep between directory polls.
+        on_tick: Optional callback invoked with elapsed seconds on each poll.
+
+    Returns:
+        Path to the newly downloaded, complete SCImago CSV file.
+
+    Raises:
+        TimeoutError: If no valid new/updated CSV finishes before ``timeout``.
+    """
+    start = time.monotonic()
+    deadline = start + max(0.0, timeout)
+    seen_sizes: dict[pathlib.Path, int] = {}
+
+    while True:
+        if on_tick is not None:
+            on_tick(time.monotonic() - start)
+
+        for path in _iter_scimago_candidates(downloads_dir):
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            prev_mtime = existing_mtimes.get(path)
+            if prev_mtime is not None and stat.st_mtime <= prev_mtime:
+                continue
+            if stat.st_size <= 0:
+                continue
+            if seen_sizes.get(path) == stat.st_size and _is_valid_scimago_file(
+                path
+            ):
+                return path
+            seen_sizes[path] = stat.st_size
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"No SCImago CSV was downloaded within {int(timeout)}s."
+            )
+        time.sleep(min(poll_interval, remaining))
+
+
 def _ensure_pinned_year(
     cache_dir: pathlib.Path,
     year: int,
@@ -522,7 +659,9 @@ def load_scimago_dataframe(csv_path: pathlib.Path) -> pl.DataFrame:
     """Loads a SCImago CSV into a normalized Polars DataFrame.
 
     SCImago exports use ';' as the field delimiter and ',' as the decimal
-    separator.
+    separator. When the optional ``Categories`` column is present, journals in
+    the top 10% (``rank / count <= 0.10``) by SJR within any category are
+    promoted to ``sjr_quartile = "D1"``.
 
     Args:
         csv_path: Path to the SCImago CSV file.
@@ -545,6 +684,7 @@ def load_scimago_dataframe(csv_path: pathlib.Path) -> pl.DataFrame:
             "Type": pl.String,
             "Publisher": pl.String,
             "Country": pl.String,
+            "Categories": pl.String,
         },
     )
 
@@ -574,7 +714,9 @@ def load_scimago_dataframe(csv_path: pathlib.Path) -> pl.DataFrame:
     if "SJR Best Quartile" in columns:
         quartile_col = pl.col("SJR Best Quartile").cast(pl.String).str
         quartile_expr = (
-            pl.when(quartile_col.strip_chars().is_in(["Q1", "Q2", "Q3", "Q4"]))
+            pl.when(
+                quartile_col.strip_chars().is_in(["D1", "Q1", "Q2", "Q3", "Q4"])
+            )
             .then(quartile_col.strip_chars())
             .otherwise(pl.lit(None, dtype=pl.String))
             .alias("sjr_quartile")
@@ -582,16 +724,85 @@ def load_scimago_dataframe(csv_path: pathlib.Path) -> pl.DataFrame:
     else:
         quartile_expr = pl.lit(None, dtype=pl.String).alias("sjr_quartile")
 
-    return raw_df.select(
-        [
-            _opt_int("Rank", "scimago_rank"),
-            _opt_str("Title", "scimago_title"),
-            _opt_str("Type", "scimago_type"),
-            _opt_str("Issn", "scimago_issn_raw"),
-            sjr_expr,
-            quartile_expr,
-            _opt_int("H index", "h_index"),
-            _opt_str("Publisher", "publisher"),
-            _opt_str("Country", "country"),
-        ]
+    output_cols = [
+        "scimago_rank",
+        "scimago_title",
+        "scimago_type",
+        "scimago_issn_raw",
+        "sjr",
+        "sjr_quartile",
+        "h_index",
+        "publisher",
+        "country",
+    ]
+    select_exprs = [
+        _opt_int("Rank", "scimago_rank"),
+        _opt_str("Title", "scimago_title"),
+        _opt_str("Type", "scimago_type"),
+        _opt_str("Issn", "scimago_issn_raw"),
+        sjr_expr,
+        quartile_expr,
+        _opt_int("H index", "h_index"),
+        _opt_str("Publisher", "publisher"),
+        _opt_str("Country", "country"),
+    ]
+    if "Categories" in columns:
+        select_exprs.append(_opt_str("Categories", "_categories"))
+
+    df = raw_df.select(select_exprs)
+
+    if "Categories" not in columns or df.height == 0:
+        return df.select(output_cols)
+
+    indexed = df.with_row_index("_row_idx")
+    cat_ranks = (
+        indexed.filter(
+            pl.col("sjr").is_not_null()
+            & pl.col("_categories").is_not_null()
+            & (pl.col("_categories") != "")
+        )
+        .select(["_row_idx", "sjr", "_categories"])
+        .with_columns(pl.col("_categories").str.split(";").alias("_cat"))
+        .explode("_cat")
+        .with_columns(
+            pl.col("_cat")
+            .str.replace(r"\s*\(Q[1-4]\)\s*$", "")
+            .str.strip_chars()
+            .alias("_cat")
+        )
+        .filter(pl.col("_cat") != "")
+        .unique(subset=["_row_idx", "_cat"], keep="first")
+        .with_columns(
+            [
+                pl.col("sjr")
+                .rank(method="min", descending=True)
+                .over("_cat")
+                .cast(pl.Int64)
+                .alias("_cat_rank"),
+                pl.len().over("_cat").cast(pl.Int64).alias("_cat_count"),
+            ]
+        )
+    )
+    d1_rows = (
+        cat_ranks.filter(
+            (pl.col("_cat_count") >= 10)
+            & (pl.col("_cat_rank") * 10 <= pl.col("_cat_count"))
+        )
+        .select(["_row_idx"])
+        .unique()
+        .with_columns(pl.lit(True).alias("_is_d1"))
+    )
+
+    if d1_rows.height == 0:
+        return df.select(output_cols)
+
+    return (
+        indexed.join(d1_rows, on="_row_idx", how="left")
+        .with_columns(
+            pl.when(pl.col("_is_d1").fill_null(False))
+            .then(pl.lit("D1"))
+            .otherwise(pl.col("sjr_quartile"))
+            .alias("sjr_quartile")
+        )
+        .select(output_cols)
     )

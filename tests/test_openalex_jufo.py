@@ -17,6 +17,7 @@ from litbug.openalex_jufo import (
     JABREF_ABBRV_URL,
     MEDLINE_JOURNALS_URL,
     OPENALEX_MANIFEST_URL,
+    OPENALEX_SCHEMA_VERSION,
     _ProgressBar,
     compute_openalex_quartiles,
     ensure_abbreviations_parquet,
@@ -399,16 +400,19 @@ def test_combined_openalex_jufo_matching_and_flagging(
     assert by_key["nat2025"]["low_quality"] == 0
 
     # PNAS (no ISSN in .bib): matched OpenAlex via alt_title, then bridged into
-    # JUFO via OpenAlex's resolved ISSN! Ranked 3 of 5 in Medicine -> Q3.
+    # JUFO via OpenAlex's resolved ISSN! Raw OpenAlex estimate is Q3, but
+    # JUFO Level 3 promotes effective_tier to D1 -> low_quality = 0.
     assert by_key["pnas2024"]["oa_match_method"] == "alt_title"
     assert by_key["pnas2024"]["jufo_match_method"] == "openalex_issn"
     assert by_key["pnas2024"]["oa_quartile"] == "Q3"
+    assert by_key["pnas2024"]["effective_tier"] == "D1"
     assert by_key["pnas2024"]["jufo_level"] == 3
-    assert by_key["pnas2024"]["low_quality"] == 1
+    assert by_key["pnas2024"]["low_quality"] == 0
 
-    # Controversial Mega Journal has highest 2yr impact (Q1), BUT JUFO Level 0
+    # Controversial Mega Journal has highest 2yr impact (D1), BUT JUFO Level 0
     # overrides it to Flagged + low_quality = 1!
-    assert by_key["mega2025"]["oa_quartile"] == "Q1"
+    assert by_key["mega2025"]["oa_quartile"] == "D1"
+    assert by_key["mega2025"]["effective_tier"] == "D1"
     assert by_key["mega2025"]["jufo_level"] == 0
     assert by_key["mega2025"]["status"] == "Flagged (JUFO L0)"
     assert by_key["mega2025"]["low_quality"] == 1
@@ -699,8 +703,165 @@ def test_best_subfield_quartile_picks_best_category() -> None:
     )
     out = compute_openalex_quartiles(df)
     by_title = {r["oa_title"]: r for r in out.iter_rows(named=True)}
-    assert by_title["Microbial Genomics"]["oa_quartile"] == "Q1"
+    assert by_title["Microbial Genomics"]["oa_quartile"] == "D1"
     assert by_title["Microbial Genomics"]["oa_field"] == "Microbiology"
+
+
+def test_openalex_d1_and_jufo_norway_promotion() -> None:
+    assert OPENALEX_SCHEMA_VERSION == "6"
+
+    # Build 10 core Biology journals with impacts 1.0..10.0 so 90th pct (9.1)
+    # yields D1 (10.0), Q1 (9.0, 8.0), Q2 (7.0, 6.0), Q3 (5.0, 4.0), Q4 (<=3).
+    rows = [
+        {
+            "openalex_id": f"https://openalex.org/S{i}",
+            "oa_title": f"Bio Journal {i}",
+            "oa_alt_titles": [],
+            "oa_issn_l": f"1000-{i:04d}",
+            "oa_issns_raw": [],
+            "oa_type": "journal",
+            "is_core": True,
+            "is_in_doaj": False,
+            "is_preprint_repo": False,
+            "oa_publisher": "BioPub",
+            "oa_country": "GB",
+            "works_count": 500,
+            "cited_by_count": 5000,
+            "two_yr_impact": float(i),
+            "h_index": 50 * i,
+            "oa_field": "Biology",
+            "oa_subfields": ["Biology"],
+        }
+        for i in range(1, 11)
+    ]
+    oa_df = compute_openalex_quartiles(pl.DataFrame(rows))
+    by_oa = {r["oa_title"]: r for r in oa_df.iter_rows(named=True)}
+    assert by_oa["Bio Journal 10"]["oa_quartile"] == "D1"
+    assert by_oa["Bio Journal 9"]["oa_quartile"] == "Q1"
+    assert by_oa["Bio Journal 7"]["oa_quartile"] == "Q2"
+    assert by_oa["Bio Journal 5"]["oa_quartile"] == "Q3"
+    assert by_oa["Bio Journal 2"]["oa_quartile"] == "Q4"
+
+    jufo_df = pl.DataFrame(
+        [
+            # Bio Journal 10 (D1) + JUFO L2 -> preserves D1!
+            {
+                "jufo_id": "10",
+                "jufo_name": "Bio Journal 10",
+                "jufo_alt_titles": [],
+                "jufo_issns": ["10000010"],
+                "jufo_level": 2,
+                "norway_level": 2,
+                "jufo_type": "Lehti/Sarja",
+                "jufo_country": "GB",
+                "jufo_publisher": "BioPub",
+            },
+            # Bio Journal 7 (Q2) + JUFO L2 -> promoted to Q1!
+            {
+                "jufo_id": "7",
+                "jufo_name": "Bio Journal 7",
+                "jufo_alt_titles": [],
+                "jufo_issns": ["10000007"],
+                "jufo_level": 2,
+                "norway_level": 1,
+                "jufo_type": "Lehti/Sarja",
+                "jufo_country": "GB",
+                "jufo_publisher": "BioPub",
+            },
+            # Bio Journal 6 (Q2) + Norway L2 only -> promoted to Q1!
+            {
+                "jufo_id": "6",
+                "jufo_name": "Bio Journal 6",
+                "jufo_alt_titles": [],
+                "jufo_issns": ["10000006"],
+                "jufo_level": 1,
+                "norway_level": 2,
+                "jufo_type": "Lehti/Sarja",
+                "jufo_country": "GB",
+                "jufo_publisher": "BioPub",
+            },
+            # Bio Journal 5 (Q3) + JUFO L3 -> promoted to D1!
+            {
+                "jufo_id": "5",
+                "jufo_name": "Bio Journal 5",
+                "jufo_alt_titles": [],
+                "jufo_issns": ["10000005"],
+                "jufo_level": 3,
+                "norway_level": 2,
+                "jufo_type": "Lehti/Sarja",
+                "jufo_country": "GB",
+                "jufo_publisher": "BioPub",
+            },
+            # Bio Journal 4 (Q3) + JUFO L0 (even with Norway L2) -> NEVER
+            # promoted; Flagged (JUFO L0), low_quality = 1!
+            {
+                "jufo_id": "4",
+                "jufo_name": "Bio Journal 4",
+                "jufo_alt_titles": [],
+                "jufo_issns": ["10000004"],
+                "jufo_level": 0,
+                "norway_level": 2,
+                "jufo_type": "Lehti/Sarja",
+                "jufo_country": "GB",
+                "jufo_publisher": "BioPub",
+            },
+        ],
+        schema={
+            "jufo_id": pl.String,
+            "jufo_name": pl.String,
+            "jufo_alt_titles": pl.List(pl.String),
+            "jufo_issns": pl.List(pl.String),
+            "jufo_level": pl.Int8,
+            "norway_level": pl.Int8,
+            "jufo_type": pl.String,
+            "jufo_country": pl.String,
+            "jufo_publisher": pl.String,
+        },
+    )
+
+    bib = """
+    @article{j10, title={T10}, journal={Bio Journal 10}, year={2025}}
+    @article{j7, title={T7}, journal={Bio Journal 7}, year={2025}}
+    @article{j6, title={T6}, journal={Bio Journal 6}, year={2025}}
+    @article{j5, title={T5}, journal={Bio Journal 5}, year={2025}}
+    @article{j4, title={T4}, journal={Bio Journal 4}, year={2025}}
+    """
+    entries = parse_bib_string(bib).entries
+    res = match_entries_openalex_jufo(
+        entries, oa_df, jufo_df, min_quartile="Q1"
+    )
+    by_key = {r["cite_key"]: r for r in res.iter_rows(named=True)}
+
+    assert by_key["j10"]["oa_quartile"] == "D1"
+    assert by_key["j10"]["effective_tier"] == "D1"
+    assert by_key["j10"]["low_quality"] == 0
+
+    assert by_key["j7"]["oa_quartile"] == "Q2"
+    assert by_key["j7"]["effective_tier"] == "Q1"
+    assert by_key["j7"]["low_quality"] == 0
+
+    assert by_key["j6"]["oa_quartile"] == "Q2"
+    assert by_key["j6"]["effective_tier"] == "Q1"
+    assert by_key["j6"]["low_quality"] == 0
+
+    assert by_key["j5"]["oa_quartile"] == "Q3"
+    assert by_key["j5"]["effective_tier"] == "D1"
+    assert by_key["j5"]["low_quality"] == 0
+
+    assert by_key["j4"]["oa_quartile"] == "Q3"
+    assert by_key["j4"]["effective_tier"] == "Q3"
+    assert by_key["j4"]["status"] == "Flagged (JUFO L0)"
+    assert by_key["j4"]["low_quality"] == 1
+
+    # Strict min_quartile="D1": only D1 effective tiers pass.
+    d1_only = match_entries_openalex_jufo(
+        entries, oa_df, jufo_df, min_quartile="D1"
+    )
+    d1_map = {r["cite_key"]: r for r in d1_only.iter_rows(named=True)}
+    assert d1_map["j10"]["low_quality"] == 0
+    assert d1_map["j5"]["low_quality"] == 0
+    assert d1_map["j7"]["low_quality"] == 1
+    assert d1_map["j6"]["low_quality"] == 1
 
 
 def test_progress_bar_formats_parts_and_bytes() -> None:

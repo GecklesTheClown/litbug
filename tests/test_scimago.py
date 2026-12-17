@@ -5,6 +5,8 @@ from __future__ import annotations
 import datetime
 import json
 import pathlib
+import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -16,10 +18,13 @@ from litbug.scimago import (
     detect_csv_year,
     download_scimago_csv,
     ensure_scimago_csv,
+    find_scimago_in_downloads,
     import_scimago_csv,
     load_scimago_dataframe,
     resolve_local_scimago_csv,
+    snapshot_scimago_downloads,
     validate_scimago_csv,
+    wait_for_scimago_download,
 )
 
 SAMPLE_CSV_2023 = (
@@ -236,3 +241,94 @@ def test_load_scimago_without_quartile_column_and_filename_year(
     assert df.height == 1
     assert df.get_column("sjr_quartile").to_list() == [None]
     assert df.get_column("sjr").to_list()[0] == pytest.approx(19.123)
+
+
+def test_load_scimago_computes_d1_from_categories(
+    tmp_path: pathlib.Path,
+) -> None:
+    lines = [
+        "Rank;Sourceid;Title;Type;Issn;SJR;SJR Best Quartile;H index;"
+        "Total Docs. (2025);Publisher;Country;Categories"
+    ]
+    # 10 Microbiology journals: rank 1 (1/10 <= 0.10) becomes D1, rank 2 stays
+    # Q1. Journal 10 also sits in Tiny Field (only 2 journals) -> stays Q4.
+    for idx in range(1, 11):
+        sjr_val = f"{11 - idx},000"
+        q = "Q1" if idx <= 3 else ("Q2" if idx <= 5 else "Q4")
+        cats = (
+            '"Microbiology (Q1); Medicine (miscellaneous) (Q1)"'
+            if idx == 1
+            else '"Microbiology (Q1); Tiny Field (Q2)"'
+            if idx == 2
+            else f'"Microbiology ({q})"'
+        )
+        lines.append(
+            f"{idx};{100 + idx};Micro J{idx};journal;100000{idx:02d};"
+            f"{sjr_val};{q};50;100;Pub;US;{cats}"
+        )
+    # Null-SJR journal in Microbiology should not inflate category count or get
+    # D1, and Small Field (< 10 journals) should never promote to D1.
+    lines.append(
+        "11;111;Null SJR Micro;journal;10000011;-;-;5;10;Pub;US;"
+        '"Microbiology (Q4)"'
+    )
+    lines.append(
+        "12;112;Small Cat Top;journal;10000012;5,000;Q1;40;50;Pub;US;"
+        '"Tiny Field (Q1)"'
+    )
+
+    csv_path = tmp_path / "scimago_2025.csv"
+    csv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    df = load_scimago_dataframe(csv_path)
+    by_title = {row["scimago_title"]: row for row in df.iter_rows(named=True)}
+
+    assert by_title["Micro J1"]["sjr_quartile"] == "D1"
+    assert by_title["Micro J2"]["sjr_quartile"] == "Q1"
+    assert by_title["Micro J4"]["sjr_quartile"] == "Q2"
+    assert by_title["Micro J10"]["sjr_quartile"] == "Q4"
+    assert by_title["Null SJR Micro"]["sjr_quartile"] is None
+    assert by_title["Small Cat Top"]["sjr_quartile"] == "Q1"
+
+
+def test_downloads_scan_and_wait_helpers(tmp_path: pathlib.Path) -> None:
+    # Partial downloads and HTML masquerading as CSV must be ignored.
+    (tmp_path / "scimagojr 2025.csv.crdownload").write_text(
+        SAMPLE_CSV_2025, encoding="utf-8"
+    )
+    (tmp_path / "scimagojr 2025.csv.part").write_text(
+        SAMPLE_CSV_2025, encoding="utf-8"
+    )
+    (tmp_path / "scimago_html.csv").write_text(
+        "<!DOCTYPE html><html>challenge</html>", encoding="utf-8"
+    )
+    assert find_scimago_in_downloads(tmp_path) is None
+
+    existing = snapshot_scimago_downloads(tmp_path)
+    target = tmp_path / "scimagojr 2025.csv"
+
+    def _delayed_write() -> None:
+        time.sleep(0.03)
+        target.write_text(SAMPLE_CSV_2025, encoding="utf-8")
+
+    writer = threading.Thread(target=_delayed_write, daemon=True)
+    writer.start()
+    found = wait_for_scimago_download(
+        downloads_dir=tmp_path,
+        existing_mtimes=existing,
+        timeout=2.0,
+        poll_interval=0.02,
+    )
+    writer.join(timeout=1.0)
+    assert found == target
+    assert find_scimago_in_downloads(tmp_path) == target
+
+    # Timing out when nothing new arrives raises TimeoutError.
+    snap_after = snapshot_scimago_downloads(tmp_path)
+    with pytest.raises(TimeoutError):
+        wait_for_scimago_download(
+            downloads_dir=tmp_path,
+            existing_mtimes=snap_after,
+            timeout=0.05,
+            poll_interval=0.02,
+        )

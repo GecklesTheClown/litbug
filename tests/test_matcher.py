@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pathlib
 
+import polars as pl
 import pytest
 
 from litbug.bib import parse_bib_string
@@ -245,3 +246,111 @@ def test_match_entries_options(tmp_path: pathlib.Path) -> None:
 
     with pytest.raises(ValueError):
         match_entries(entries, scimago_df, min_quartile="Q5")
+
+
+def test_match_entries_scimago_with_d1_and_jufo(
+    tmp_path: pathlib.Path,
+) -> None:
+    scimago_csv = (
+        "Rank;Sourceid;Title;Type;Issn;SJR;SJR Best Quartile;H index;"
+        "Total Docs. (2025);Publisher;Country\n"
+        '1;100;Nature;journal;"00280836, 14764687";19,123;D1;1420;2600;'
+        "Nature Research;United Kingdom\n"
+        "2;101;Flagged Mega Journal;journal;55556666;5,100;Q1;200;1000;"
+        "MegaPress;CH\n"
+        "3;102;Good Q1 Journal;journal;11112222;2,100;Q1;120;500;"
+        "SocPress;US\n"
+    )
+    scimago_path = tmp_path / "scimago_2025.csv"
+    scimago_path.write_text(scimago_csv, encoding="utf-8")
+    scimago_df = load_scimago_dataframe(scimago_path)
+
+    jufo_df = pl.DataFrame(
+        [
+            {
+                "jufo_id": "1",
+                "jufo_name": "Nature (London)",
+                "jufo_alt_titles": [],
+                "jufo_issns": ["00280836"],
+                "jufo_level": 3,
+                "norway_level": 2,
+                "jufo_type": "Lehti/Sarja",
+                "jufo_country": "GB",
+                "jufo_publisher": "Nature Research",
+            },
+            {
+                "jufo_id": "2",
+                "jufo_name": "Flagged Mega Journal",
+                "jufo_alt_titles": [],
+                "jufo_issns": ["55556666"],
+                "jufo_level": 0,
+                "norway_level": 0,
+                "jufo_type": "Lehti/Sarja",
+                "jufo_country": "CH",
+                "jufo_publisher": "MegaPress",
+            },
+            {
+                "jufo_id": "3",
+                "jufo_name": "Good Q1 Journal",
+                "jufo_alt_titles": [],
+                "jufo_issns": ["11112222"],
+                "jufo_level": 1,
+                "norway_level": 1,
+                "jufo_type": "Lehti/Sarja",
+                "jufo_country": "US",
+                "jufo_publisher": "SocPress",
+            },
+        ],
+        schema={
+            "jufo_id": pl.String,
+            "jufo_name": pl.String,
+            "jufo_alt_titles": pl.List(pl.String),
+            "jufo_issns": pl.List(pl.String),
+            "jufo_level": pl.Int8,
+            "norway_level": pl.Int8,
+            "jufo_type": pl.String,
+            "jufo_country": pl.String,
+            "jufo_publisher": pl.String,
+        },
+    )
+
+    bib = """
+    @article{nat, title={Top}, journal={Nature}, year={2025}}
+    @article{flagged, title={Bad}, journal={Flagged Mega Journal}, year={2025}}
+    @article{goodq1, title={Ok}, journal={Good Q1 Journal}, year={2025}}
+    """
+    entries = parse_bib_string(bib).entries
+    res = match_entries(entries, scimago_df, jufo_df=jufo_df)
+    by_key = {row["cite_key"]: row for row in res.iter_rows(named=True)}
+
+    # Nature has no ISSN in BibTeX, matched SCImago by title, then bridged via
+    # SCImago's resolved ISSN into JUFO!
+    assert by_key["nat"]["sjr_quartile"] == "D1"
+    assert by_key["nat"]["jufo_level"] == 3
+    assert by_key["nat"]["jufo_match_method"] == "scimago_issn"
+    assert by_key["nat"]["low_quality"] == 0
+
+    # JUFO Level 0 overrides SCImago Q1 -> Flagged (JUFO L0), low_quality = 1!
+    assert by_key["flagged"]["sjr_quartile"] == "Q1"
+    assert by_key["flagged"]["jufo_level"] == 0
+    assert by_key["flagged"]["status"] == "Flagged (JUFO L0)"
+    assert by_key["flagged"]["low_quality"] == 1
+
+    # Good Q1 passes default Q1 threshold.
+    assert by_key["goodq1"]["low_quality"] == 0
+
+    # min_quartile="D1" flags Q1 as low_quality = 1 while D1 passes.
+    d1_res = match_entries(
+        entries, scimago_df, min_quartile="D1", jufo_df=jufo_df
+    )
+    d1_map = {row["cite_key"]: row for row in d1_res.iter_rows(named=True)}
+    assert d1_map["nat"]["low_quality"] == 0
+    assert d1_map["goodq1"]["low_quality"] == 1
+
+    # min_jufo_level=2 flags Good Q1 (JUFO L1).
+    jufo_res = match_entries(
+        entries, scimago_df, jufo_df=jufo_df, min_jufo_level=2
+    )
+    jufo_map = {row["cite_key"]: row for row in jufo_res.iter_rows(named=True)}
+    assert jufo_map["nat"]["low_quality"] == 0
+    assert jufo_map["goodq1"]["low_quality"] == 1
