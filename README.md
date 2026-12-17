@@ -106,7 +106,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
 ```
 
-### Install as a CLI tool (recommended)
+### 1. Install `litbug` as a CLI tool (recommended)
 
 Install `litbug` globally with `uv tool` so you can run it from any directory:
 
@@ -114,11 +114,29 @@ Install `litbug` globally with `uv tool` so you can run it from any directory:
 uv tool install git+https://github.com/GecklesTheClown/litbug.git
 ```
 
-To upgrade later:
+To upgrade or reinstall the latest version from GitHub later:
 
 ```bash
-uv tool upgrade litbug
+uv tool install --force --refresh git+https://github.com/GecklesTheClown/litbug.git
 ```
+
+### 2. Set up official SCImago SJR rankings (recommended, once a year)
+
+SCImago puts a Cloudflare check on direct downloads and only publishes new
+rankings once a year. Run:
+
+```bash
+litbug scimago
+```
+
+This opens `scimagojr.com/journalrank.php` in your browser—just click
+**Download data** and `litbug` will watch `~/Downloads`, validate the file, and
+cache it automatically. Once cached, every `litbug refs.bib` run automatically
+uses official **SCImago D1/Q1–Q4 + JUFO + Crossref citations**.
+
+*(Already downloaded the CSV? Run `litbug scimago --from-downloads`. If you skip
+this step altogether, `litbug` automatically falls back to **OpenAlex + JUFO +
+Crossref** with zero setup.)*
 
 ### Run without installing
 
