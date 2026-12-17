@@ -8,6 +8,7 @@ import polars as pl
 import pytest
 
 import litbug.cli as cli_module
+from litbug.citations import PaperCitationInfo
 from litbug.cli import main as cli_main
 from litbug.openalex_jufo import CachedSource
 from litbug.scimago import ScimagoDataset
@@ -49,12 +50,27 @@ CLI_SAMPLE_BIB = r"""
 """
 
 
-def test_cli_end_to_end_with_local_scimago_csv(tmp_path: pathlib.Path) -> None:
+def test_cli_end_to_end_with_local_scimago_csv(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     scimago_csv = tmp_path / "scimago_2025.csv"
     scimago_csv.write_text(CLI_SAMPLE_SCIMAGO, encoding="utf-8")
 
     bib_file = tmp_path / "refs.bib"
     bib_file.write_text(CLI_SAMPLE_BIB, encoding="utf-8")
+
+    monkeypatch.setattr(
+        cli_module,
+        "fetch_paper_citations",
+        lambda **_kw: (
+            {
+                "10.1038/s41586-024-00001-1": PaperCitationInfo(citations=142),
+                "10.23987/sts.12345": PaperCitationInfo(citations=19),
+            },
+            None,
+        ),
+    )
 
     out_dir = tmp_path / "reports"
     exit_code = cli_main(
@@ -77,14 +93,19 @@ def test_cli_end_to_end_with_local_scimago_csv(tmp_path: pathlib.Path) -> None:
     assert df.height == 3
     assert "low_quality" in df.columns
     assert "is_preprint" in df.columns
+    assert "citations" in df.columns
     by_key = {row["cite_key"]: row for row in df.iter_rows(named=True)}
     assert by_key["smith2024nature"]["low_quality"] == 0
+    assert by_key["smith2024nature"]["citations"] == 142
     assert by_key["lee2022sts"]["low_quality"] == 1
+    assert by_key["lee2022sts"]["citations"] == 19
     assert by_key["arxiv2025pre"]["low_quality"] == 0
     assert by_key["arxiv2025pre"]["status"] == "Preprint"
 
     html_text = html_out.read_text(encoding="utf-8")
     assert "LitterBug Journal Ranking Report" in html_text
+    assert "<th>" in html_text and "Citations</th>" in html_text
+    assert ">142<" in html_text
     assert "smith2024nature" in html_text
     assert "Preprint (arXiv)" in html_text
     assert "1 (Low)" in html_text
@@ -337,6 +358,14 @@ def test_cli_default_openalex_jufo_mode_end_to_end(
         "ensure_abbreviations_parquet",
         lambda **_kw: None,
     )
+    monkeypatch.setattr(
+        cli_module,
+        "fetch_paper_citations",
+        lambda **_kw: (
+            {"10.1038/s41586-024-00001-1": PaperCitationInfo(citations=88)},
+            None,
+        ),
+    )
 
     bib_file = tmp_path / "refs.bib"
     bib_file.write_text(CLI_SAMPLE_BIB, encoding="utf-8")
@@ -346,7 +375,9 @@ def test_cli_default_openalex_jufo_mode_end_to_end(
     df = pl.read_csv(out_dir / "refs_report.csv")
     assert "oa_quartile" in df.columns
     assert "jufo_level" in df.columns
+    assert "citations" in df.columns
     html_text = (out_dir / "refs_report.html").read_text(encoding="utf-8")
     assert "OpenAlex (2026-10-14) + JUFO" in html_text
     assert "Level 3 (Top)" in html_text
     assert "JUFO L0" in html_text
+    assert ">88<" in html_text

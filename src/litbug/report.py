@@ -254,6 +254,9 @@ def render_html_report(
         status = row["status"] or ""
         low_q = row.get("low_quality")
         h_index = row["h_index"]
+        citations = row.get("citations")
+        cites_sort = citations if citations is not None else -1
+        cites_display = f"{citations:,}" if citations is not None else "&mdash;"
         doi = row["doi"] or ""
         title_text = _esc(row["title"] or "(Untitled)")
         if doi:
@@ -308,6 +311,8 @@ def render_html_report(
                 f"<td>{_quartile_badge(quartile or None)}</td>"
                 f"<td>{_jufo_badge(jufo_level)}</td>"
                 f"{low_cell}"
+                f'<td class="num" data-sort="{cites_sort}">'
+                f"{cites_display}</td>"
                 f'<td class="num" data-sort="{impact_sort}">'
                 f"{_format_float(impact_val)}</td>"
                 f'<td class="num" data-sort="{h_sort}">{h_display}</td>'
@@ -335,6 +340,8 @@ def render_html_report(
                 f"<td>{_status_badge(status, row['preprint_source'])}</td>"
                 f"<td>{_quartile_badge(quartile or None)}</td>"
                 f"{low_cell}"
+                f'<td class="num" data-sort="{cites_sort}">'
+                f"{cites_display}</td>"
                 f'<td class="num" data-sort="{sjr_sort}">'
                 f"{_format_float(sjr_val)}</td>"
                 f'<td class="num" data-sort="{h_sort}">{h_display}</td>'
@@ -578,6 +585,7 @@ def render_html_report(
             <th>Quartile</th>
             {jufo_header}
             {low_header}
+            <th class="num">Citations</th>
             {metric_header}
             <th class="num">H-Index</th>
             {core_header}

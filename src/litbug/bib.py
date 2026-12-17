@@ -76,6 +76,7 @@ class BibEntry:
         is_preprint: True if the entry is detected as a preprint or unpublished
             work.
         preprint_source: Label of the preprint server or status if applicable.
+        citations: Optional per-paper citation count resolved via Crossref.
     """
 
     row_id: int
@@ -90,6 +91,7 @@ class BibEntry:
     url: str
     is_preprint: bool
     preprint_source: str | None
+    citations: int | None = None
 
 
 @dataclasses.dataclass(frozen=True)

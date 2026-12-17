@@ -10,6 +10,10 @@ from collections.abc import Sequence
 import polars as pl
 
 from litbug.bib import parse_bib_file
+from litbug.citations import (
+    enrich_entries_with_citations,
+    fetch_paper_citations,
+)
 from litbug.matcher import match_entries, match_entries_openalex_jufo
 from litbug.openalex_jufo import (
     SourceDownloadError,
@@ -101,6 +105,11 @@ def _build_check_parser() -> argparse.ArgumentParser:
         "--no-low-quality",
         action="store_true",
         help="Omit the binary low_quality column from CSV and HTML reports.",
+    )
+    parser.add_argument(
+        "--no-citations",
+        action="store_true",
+        help="Skip fetching per-paper citation counts from Crossref.",
     )
     parser.add_argument(
         "--flag-preprints",
@@ -275,6 +284,18 @@ def _run_check(args: Sequence[str]) -> int:
             file=sys.stderr,
         )
 
+    entries = parse_result.entries
+    if not parsed.no_citations:
+        citation_map, cite_warning = fetch_paper_citations(
+            entries=entries,
+            cache_dir=parsed.cache_dir,
+            offline=parsed.offline,
+            force_update=parsed.force_update,
+        )
+        if cite_warning:
+            print(f"Warning: {cite_warning}", file=sys.stderr)
+        entries = enrich_entries_with_citations(entries, citation_map)
+
     include_low_quality = not parsed.no_low_quality
     scimago_year: int | None = None
 
@@ -308,7 +329,7 @@ def _run_check(args: Sequence[str]) -> int:
         dataset_label = f"SCImago {dataset.year or 'local'} ({dataset.source})"
         scimago_df = load_scimago_dataframe(dataset.path)
         results_df = match_entries(
-            entries=parse_result.entries,
+            entries=entries,
             scimago_df=scimago_df,
             min_quartile=parsed.min_quartile,
             include_low_quality=include_low_quality,
@@ -334,7 +355,7 @@ def _run_check(args: Sequence[str]) -> int:
         oa_df = pl.read_parquet(oa_source.path)
         jufo_df = pl.read_parquet(jufo_source.path)
         results_df = match_entries_openalex_jufo(
-            entries=parse_result.entries,
+            entries=entries,
             openalex_df=oa_df,
             jufo_df=jufo_df,
             min_quartile=parsed.min_quartile,

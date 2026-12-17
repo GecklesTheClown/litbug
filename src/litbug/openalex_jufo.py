@@ -38,7 +38,7 @@ JABREF_ABBRV_URL = (
 )
 
 OPENALEX_CACHE_FILE = "openalex_sources.parquet"
-OPENALEX_SCHEMA_VERSION = "4"
+OPENALEX_SCHEMA_VERSION = "5"
 JUFO_CACHE_FILE = "jufo_channels.parquet"
 ABBREVIATIONS_CACHE_FILE = "journal_abbreviations.parquet"
 SOURCES_META_FILE = "sources_metadata.json"
@@ -444,23 +444,31 @@ def compute_openalex_quartiles(sources_df: pl.DataFrame) -> pl.DataFrame:
             pl.lit(None, dtype=pl.String).alias("oa_quartile")
         ).drop(["_src_idx", *drop_cols])
 
-    core_cuts = (
-        eligible_pairs.filter(pl.col("is_core"))
-        .group_by("oa_subfields")
-        .agg(
-            [
-                pl.len().alias("_core_n"),
-                pl.col("two_yr_impact")
-                .quantile(0.75, interpolation="linear")
-                .alias("_c_q1"),
-                pl.col("two_yr_impact")
-                .quantile(0.50, interpolation="linear")
-                .alias("_c_q2"),
-                pl.col("two_yr_impact")
-                .quantile(0.25, interpolation="linear")
-                .alias("_c_q3"),
-            ]
-        )
+    # Compute undiluted subfield cutoffs from each journal's PRIMARY (#1)
+    # subfield only so multi-subfield journals do not drag down cutoffs of
+    # secondary categories (e.g., Cancer Research).
+    primary_core = df.filter(
+        pl.col("is_core")
+        & pl.col("oa_type").is_in(list(_RANKED_SOURCE_TYPES))
+        & (pl.col("works_count") >= _MIN_WORKS_FOR_QUARTILE)
+        & pl.col("two_yr_impact").is_not_null()
+        & (pl.col("two_yr_impact") > 0.0)
+        & pl.col("oa_field").is_not_null()
+        & (pl.col("oa_field") != "")
+    )
+    core_cuts = primary_core.group_by("oa_field").agg(
+        [
+            pl.len().alias("_core_n"),
+            pl.col("two_yr_impact")
+            .quantile(0.75, interpolation="linear")
+            .alias("_c_q1"),
+            pl.col("two_yr_impact")
+            .quantile(0.50, interpolation="linear")
+            .alias("_c_q2"),
+            pl.col("two_yr_impact")
+            .quantile(0.25, interpolation="linear")
+            .alias("_c_q3"),
+        ]
     )
     all_cuts = eligible_pairs.group_by("oa_subfields").agg(
         [
@@ -475,7 +483,12 @@ def compute_openalex_quartiles(sources_df: pl.DataFrame) -> pl.DataFrame:
             .alias("_a_q3"),
         ]
     )
-    cutoffs = all_cuts.join(core_cuts, on="oa_subfields", how="left").select(
+    cutoffs = all_cuts.join(
+        core_cuts,
+        left_on="oa_subfields",
+        right_on="oa_field",
+        how="left",
+    ).select(
         [
             "oa_subfields",
             pl.when(pl.col("_core_n").fill_null(0) >= 4)

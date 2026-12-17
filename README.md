@@ -35,6 +35,9 @@ not going to change your life, but it certainly saved me a bit of time :)
 - **Optional SCImago (SJR) mode**: Pass a local SCImago CSV via
   `--scimago-csv <file>` (or cache it with `litbug import <file>`) whenever you
   want official Scopus/SCImago SJR quartiles.
+- **Per-paper citation counts (default)**: Automatically fetches paper citation
+  counts (and fallback ISSNs) in batches via Crossref's free DOI API, cached
+  locally for 7 days (skip with `--no-citations` or `--offline`).
 - **CSV & HTML reports**: Outputs a clean CSV via Polars and a self-contained
   filterable/sortable HTML report.
 
